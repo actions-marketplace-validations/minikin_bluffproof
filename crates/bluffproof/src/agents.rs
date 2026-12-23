@@ -1,10 +1,13 @@
+mod guard;
 mod lifecycle;
+mod walk;
 
 pub(crate) use lifecycle::{Agent, Event, run_hook};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -13,57 +16,67 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::config::Config;
-use crate::gherkin::compiler::{read_optional, write_if_changed};
+use crate::diagnostics::{Code, CommandReport, Failure, Stage};
+use crate::gherkin::compiler::{apply_installation, read_optional};
+use crate::project_fs::{Entry, ProjectRoot, describe, open_regular};
 use crate::verify::create_dir_all_for;
+
+use walk::{Input, Inputs};
 
 const BEGIN: &str = "<!-- BEGIN BLUFFPROOF -->";
 const END: &str = "<!-- END BLUFFPROOF -->";
 const RULES: &str = "\
-- Get human approval before changing an existing feature in `specs/`.
+- Before your first change here, read `bluffproof guide`. It explains every step.
+- Get human approval before changing an existing feature in `specs/`. Never weaken a rule, scenario, theorem or adapter to get a pass.
 - Run `bluffproof compile` after changing a feature. Edit the model and proofs outside the generated regions.
 - Prove each rule as a property of the model. Remove every `sorry` and run `bluffproof verify --proof-only`.
-- Connect the parity harness to the production implementation and run `bluffproof verify --require-suites`.
+- While proving one spec, run `bluffproof verify --proof-only --spec <Name>` for a faster check. It does not replace the full verify.
+- Connect the parity harness to the production implementation. After your last edit, run `bluffproof verify --require-suites`.
+";
+/// Added to the rules of a project that compiles `OpenSpec` capabilities.
+const OPENSPEC_RULES: &str = "\
+- Treat the OpenSpec specs listed under `[openspec]` in `.bluffproof.toml` like features: get human approval before changing one, and write typed values in its scenarios (`- **GIVEN** weightGrams is 500`).
+- List a change under `[openspec] changes` to verify its deltas before `openspec archive`. Remove it from the list after archiving.
 ";
 const SKILL_HEADER: &str = "\
 ---
 name: bluffproof
-description: Compile Gherkin specs, prove the Lean model, and verify implementation parity.
+description: Write rules in plain language, prove a Lean model of them, and compare the real code with it. Use when adding or changing behavior that Bluffproof verifies.
 ---
 ";
 const SKILL_BODY: &str = "\
-Use this workflow when adding or changing verified behavior in a repository managed by Bluffproof.
+Read `bluffproof guide` first. It has the feature syntax, proofs that work, adapters and a table of error messages. This is the short version.
 
-### 1. Keep specifications human-owned
+### 1. The human owns the rules
 
-- Ask for explicit approval before editing an existing `.feature.md` or `.feature` file under `specs/`. Creating a new file under `specs/` is allowed without extra approval.
-- Use Markdown with Gherkin in `.feature.md` files. Write sections as headings, put steps in a bullet list, and wrap tags in backticks. Use tables or JSON code fences for attachments.
-- Use classic Gherkin in `.feature` files. Attach inputs and outputs with `Given` and `Then` clauses, DataTables, or JSON DocStrings (`\"\"\"json`). In both formats, put `@slug(<slug>)` or `@enum(<field>: a, b)` tags above the feature heading.
-- Keep integers non-negative within `0 .. 9007199254740991`, and use `camelCase` keys.
+- Draft a new `.feature.md` under `specs/`, show the rules in plain language with an example at each limit, and wait for approval before you prove anything.
+- Get explicit approval before you change an existing feature or an OpenSpec requirement that Bluffproof compiles. `bluffproof diff --base <ref>` lists what a branch removed, changed or loosened.
 
-### 2. Compile Lean scaffolding and parity harnesses
+### 2. Compile
 
-Run the compiler from the repository root after adding or updating a feature file.
+Run `bluffproof compile` after every change to a feature. It never changes a model or proof you wrote. When your code no longer fits the feature, it exits 10 and names the lines to change.
 
-```bash
-bluffproof compile
-```
+Values in a step are `true`, `false`, whole numbers, one bare word, or text in double quotes: `reason is \"over the limit\"`. Tables under a step start with `| field | value |`. Compare the field types that `compile` prints with what you meant.
 
-Never edit `formal/Specs/OracleWire.lean` or lines inside `-- BEGIN GENERATED ... -- END GENERATED` blocks in `formal/Specs/*.lean`. Regenerate them with `bluffproof compile`.
+To rename a feature, keep its old name with `@slug(<old-slug>)`. Do not delete or move the generated files.
 
-### 3. Implement the Lean model and prove every rule
+Never edit lines between `-- BEGIN GENERATED` and `-- END GENERATED`, `formal/Specs/OracleWire.lean` or the `*Check.lean` file of a feature.
 
-Edit only `def evaluate` and the `theorem` section of `formal/Specs/<SpecName>.lean`:
+### 3. Model and prove
 
-1. Write a total `evaluate` function without `partial`, `sorry`, `admit`, `axiom`, `native_decide`, or `set_option`.
-2. Replace every `sorry` stub with a non-vacuous theorem about `evaluate` for each `Rule:` in the feature file.
-3. Re-run `bluffproof compile` if you add public theorems so `formal/Specs/<SpecName>Check.lean` includes them in `#print axioms`.
-4. Run `bluffproof verify --proof-only` until Forbidden Scan, Spec Discovery, Lake Build, Kernel Check, and Axiom Audit pass.
+Edit `formal/Specs/<SpecName>.lean` with your file editing tool, not with a script:
 
-### 4. Wire parity tests and verify before stopping
+1. Write a total `def evaluate` from the approved rules, not from the code.
+2. Use plain `def`, `theorem`, `structure` and `inductive`. `notation`, `variable`, `local`, `set_option` and most other commands are refused, an `instance` must be for a type you declare, and no name may hide one of Lean such as `min`.
+3. Replace every `sorry` stub with a theorem that states the whole rule about `evaluate`.
+4. Run `bluffproof verify --proof-only --spec <SpecName>` until it passes. It checks one spec and does not run your code.
 
-1. Connect the generated test under `tests/` (`proptest`, `fast-check`, or `hypothesis`) to your production implementation, keeping the Lean oracle as the expected side across every input of a boolean and enum domain of at most 1,000 values, or across 1,000 or more generated inputs otherwise, plus the wire-rejection checks.
-2. Run `bluffproof verify --require-suites` after your final edit so `formal/.lake/bluffproof-verified.json` records a fresh passing verification stamp.
-3. When a counterexample appears, fix the implementation divergence rather than relaxing the oracle or tests, or ask the user before revising `specs/`.
+### 4. Compare the real code and finish
+
+1. Make the `evaluate` function of the generated test call the production function. Convert values there and nothing else.
+2. Run `bluffproof verify --require-suites`, without `--spec` or `--proof-only`, after your final edit. Rely on `decision` in `--format json`, not on the exit code: only `passed` means that the code was compared.
+3. When it prints a counterexample, check the input against the approved rules and fix the side that breaks them. Never relax a rule, theorem, adapter or test. If the rules do not settle it, ask the human.
+4. Report what was proved for the model, how many inputs were compared, and what the human has to trust.
 ";
 const WRAPPER: &str = include_str!("agents/hook.sh");
 pub(crate) const WRAPPER_PATH: &str = ".agents/hooks/bluffproof-hook.sh";
@@ -73,25 +86,63 @@ const STAMP_SCHEMA: u64 = 1;
 /// The verification rules epoch a stamp records with the crate version. A stamp from another
 /// version or epoch is stale. Bump it with every change to what verification accepts or to what
 /// the fingerprint covers, so a stamp an older, looser verifier wrote stops allowing a stop.
-const STAMP_RULES: u64 = 4;
+const STAMP_RULES: u64 = 12;
 const SESSION: &str = "formal/.lake/bluffproof-sessions.json";
 const SESSION_LOCK: &str = "formal/.lake/bluffproof-sessions.lock";
 
-pub(crate) fn run_agents(root: &Path, check: bool) -> i32 {
-    if let Err(message) = install(root, check) {
-        eprintln!("error: {message}");
-        return 1;
-    }
-    0
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AgentsOptions {
+    pub(crate) check: bool,
+    pub(crate) json: bool,
 }
 
-pub(crate) fn install(root: &Path, check: bool) -> Result<(), String> {
-    let installation = plan_install(root)?;
-    if check {
-        installation.check(root)
-    } else {
-        installation.apply()
+pub(crate) fn run_agents(root: &Path, options: AgentsOptions) -> i32 {
+    let result = install(root, options.check);
+    if options.json {
+        let updated = result.as_ref().ok().copied().flatten().unwrap_or(0);
+        let details = std::iter::once(("agentFiles".into(), json!(updated)));
+        let report = CommandReport::new("agents", details.collect());
+        return match result {
+            Ok(_) => {
+                report.print();
+                0
+            }
+            Err(failure) => {
+                let code = failure.code.exit_code();
+                report.failed(root, &[failure]).print();
+                code
+            }
+        };
     }
+    match result {
+        Ok(None) => 0,
+        Ok(Some(0)) => {
+            println!("Every agent file is up to date.");
+            0
+        }
+        Ok(Some(count)) => {
+            let files = if count == 1 { "file" } else { "files" };
+            println!("Installed or updated {count} agent {files}.");
+            0
+        }
+        Err(failure) => {
+            eprintln!("error: {failure}");
+            failure.code.exit_code()
+        }
+    }
+}
+
+/// Installs the agent files and returns how many it wrote, or only checks them.
+fn install(root: &Path, check: bool) -> Result<Option<usize>, Failure> {
+    let failed = |code| Failure::at(Stage::Agents, code);
+    let installation = plan_install(root).map_err(failed(Code::Internal))?;
+    if check {
+        let checked = installation.check(root).map(|()| None);
+        return checked.map_err(failed(Code::AgentFiles));
+    }
+    let count = installation.write_targets().count();
+    let applied = apply_installation(root, installation).map(|()| Some(count));
+    applied.map_err(failed(Code::Internal))
 }
 
 pub(crate) struct Installation {
@@ -117,42 +168,21 @@ pub(crate) fn plan_install(root: &Path) -> Result<Installation, String> {
             "Verify with Bluffproof",
         ),
     ];
+    let openspec = if matches!(crate::gherkin::openspec::configured(root), Ok(Some(_))) {
+        OPENSPEC_RULES
+    } else {
+        ""
+    };
     let mut files = Vec::new();
     for (name, header, title) in docs {
-        let path = root.join(name);
-        let source = read_optional(&path)?;
-        let pointer = if name == "CLAUDE.md" {
-            "See `.claude/rules/bluffproof.md` for the project rules.\n\n"
-        } else {
-            ""
-        };
-        let body = if name.ends_with("SKILL.md") {
-            SKILL_BODY
-        } else {
-            RULES
-        };
-        let managed = format!("{BEGIN}\n\n## {title}\n\n{pointer}{body}\n{END}");
-        let updated = merge_markdown(source.as_deref(), header, &managed)
-            .map_err(|message| format!("{name}: {message}"))?;
-        files.push((path, source.as_deref() != Some(&updated), updated));
+        files.push(planned_doc(root, name, header, title, openspec)?);
     }
     for (name, agent) in [
         (".claude/settings.json", Agent::Claude),
         (".codex/hooks.json", Agent::Codex),
         (".agents/hooks.json", Agent::Antigravity),
     ] {
-        let path = root.join(name);
-        let source = read_optional(&path)?;
-        let mut settings: Value = match source {
-            Some(source) => {
-                serde_json::from_str(&source).map_err(|err| format!("{name}: {err}"))?
-            }
-            None => json!({}),
-        };
-        let changed =
-            merge_hooks(&mut settings, agent).map_err(|message| format!("{name}: {message}"))?;
-        let updated = serde_json::to_string_pretty(&settings).map_err(|err| err.to_string())?;
-        files.push((path, changed, format!("{updated}\n")));
+        files.push(planned_hooks(root, name, agent)?);
     }
 
     let wrapper = root.join(WRAPPER_PATH);
@@ -164,6 +194,46 @@ pub(crate) fn plan_install(root: &Path) -> Result<Installation, String> {
         wrapper,
         executable,
     })
+}
+
+/// The rules or skill file `name` as it should read, and whether that differs from what is there.
+fn planned_doc(
+    root: &Path,
+    name: &str,
+    header: &str,
+    title: &str,
+    openspec: &str,
+) -> Result<(PathBuf, bool, String), String> {
+    let path = root.join(name);
+    let source = read_optional(&path)?;
+    let pointer = if name == "CLAUDE.md" {
+        "See `.claude/rules/bluffproof.md` for the project rules.\n\n"
+    } else {
+        ""
+    };
+    let body = if name.ends_with("SKILL.md") {
+        SKILL_BODY
+    } else {
+        RULES
+    };
+    let managed = format!("{BEGIN}\n\n## {title}\n\n{pointer}{body}{openspec}\n{END}");
+    let updated = merge_markdown(source.as_deref(), header, &managed)
+        .map_err(|message| format!("{name}: {message}"))?;
+    Ok((path, source.as_deref() != Some(&updated), updated))
+}
+
+/// The settings file `name` with the hooks of `agent` merged in, and whether they changed it.
+fn planned_hooks(root: &Path, name: &str, agent: Agent) -> Result<(PathBuf, bool, String), String> {
+    let path = root.join(name);
+    let source = read_optional(&path)?;
+    let mut settings: Value = match source {
+        Some(source) => serde_json::from_str(&source).map_err(|err| format!("{name}: {err}"))?,
+        None => json!({}),
+    };
+    let changed =
+        merge_hooks(&mut settings, agent).map_err(|message| format!("{name}: {message}"))?;
+    let updated = serde_json::to_string_pretty(&settings).map_err(|err| err.to_string())?;
+    Ok((path, changed, format!("{updated}\n")))
 }
 
 impl Installation {
@@ -199,22 +269,6 @@ impl Installation {
 
     pub(crate) fn wrapper_chmod_target(&self) -> Option<&Path> {
         (!self.executable).then_some(self.wrapper.as_path())
-    }
-
-    pub(crate) fn apply(self) -> Result<(), String> {
-        for (path, changed, content) in self.files {
-            if changed {
-                write_if_changed(&path, &content)?;
-            }
-        }
-        #[cfg(unix)]
-        if !self.executable {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.wrapper, fs::Permissions::from_mode(0o755)).map_err(
-                |err| format!("setting permissions on {}: {err}", self.wrapper.display()),
-            )?;
-        }
-        Ok(())
     }
 }
 
@@ -271,47 +325,42 @@ fn merge_hooks(settings: &mut Value, agent: Agent) -> Result<bool, String> {
         .as_object_mut()
         .ok_or_else(|| format!("{key} must be an object"))?;
     let mut changed = false;
-    for (event, matcher) in [
-        (
-            "PreToolUse",
-            match agent {
-                Agent::Claude => Some("Edit|Write|MultiEdit|Bash"),
-                Agent::Codex => Some("^(Bash|apply_patch)$"),
-                Agent::Antigravity => Some("edit_file|write_file|run_command"),
-            },
-        ),
-        (
-            "PostToolUse",
-            match agent {
-                Agent::Claude => Some("Edit|Write|MultiEdit"),
-                Agent::Codex => Some("^(Bash|apply_patch)$"),
-                Agent::Antigravity => Some("edit_file|write_file"),
-            },
-        ),
-        ("SessionStart", None),
-        ("Stop", None),
-    ] {
-        let invocation = match agent {
-            Agent::Claude => format!("\"$CLAUDE_PROJECT_DIR\"/{WRAPPER_PATH} claude {event}"),
-            Agent::Codex => format!(
-                "sh -c 'd=$PWD; while [ \"$d\" != / ] && [ ! -f \"$d/{WRAPPER_PATH}\" ]; do d=$(dirname \"$d\"); done; if [ -x \"$d/{WRAPPER_PATH}\" ]; then exec \"$d/{WRAPPER_PATH}\" codex {event}; else cat >/dev/null 2>&1 || true; printf \"{{}}\\n\"; fi'"
-            ),
-            Agent::Antigravity => format!("./hooks/bluffproof-hook.sh antigravity {event}"),
-        };
+    for event in ["PreToolUse", "PostToolUse", "SessionStart", "Stop"] {
+        let matcher = hook_matcher(agent, event);
         let entries = hooks
             .entry(event)
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or_else(|| format!("{key}.{event} must be an array"))?;
-        let hook = json!({"type": "command", "command": invocation});
-        changed |= merge_hook_entries(
-            entries,
-            matcher,
-            &hook,
-            agent == Agent::Antigravity && matcher.is_none(),
-        )?;
+        let hook = json!({"type": "command", "command": hook_command(agent, event)});
+        let flat = agent == Agent::Antigravity && matcher.is_none();
+        changed |= merge_hook_entries(entries, matcher, &hook, flat)?;
     }
     Ok(changed)
+}
+
+/// The tools an event runs for, or `None` for an event that has none.
+fn hook_matcher(agent: Agent, event: &str) -> Option<&'static str> {
+    let is_before = event == "PreToolUse";
+    if !is_before && event != "PostToolUse" {
+        return None;
+    }
+    Some(match agent {
+        Agent::Claude => "Edit|Write|MultiEdit|Bash",
+        Agent::Codex => "^(Bash|apply_patch)$",
+        Agent::Antigravity if is_before => "edit_file|write_file|run_command",
+        Agent::Antigravity => "edit_file|write_file",
+    })
+}
+
+fn hook_command(agent: Agent, event: &str) -> String {
+    match agent {
+        Agent::Claude => format!("\"$CLAUDE_PROJECT_DIR\"/{WRAPPER_PATH} claude {event}"),
+        Agent::Codex => format!(
+            "sh -c 'd=$PWD; while [ \"$d\" != / ] && [ ! -f \"$d/{WRAPPER_PATH}\" ]; do d=$(dirname \"$d\"); done; if [ -x \"$d/{WRAPPER_PATH}\" ]; then exec \"$d/{WRAPPER_PATH}\" codex {event}; else cat >/dev/null 2>&1 || true; printf \"{{}}\\n\"; fi'"
+        ),
+        Agent::Antigravity => format!("./hooks/bluffproof-hook.sh antigravity {event}"),
+    }
 }
 
 fn merge_hook_entries(
@@ -646,6 +695,14 @@ pub(crate) fn report_input_aliases(
             &|_| false,
         )?;
     }
+    let guard = root.join(guard::GUARD_DIR);
+    paths(
+        &guard,
+        &guard,
+        &mut BTreeSet::new(),
+        &mut protected_files,
+        &|_| true,
+    )?;
     Ok(ReportInputAliases {
         fingerprinted: InputIdentities::collect(input_files(
             root,
@@ -660,11 +717,12 @@ pub(crate) fn report_input_aliases(
 /// `buildDir`, it walks that directory and leaves out the same files the stamp does, so a session
 /// baseline sees a file in a `buildDir` named `target`.
 pub(crate) fn fingerprint(root: &Path) -> Result<String, String> {
-    let outputs = fs::read(root.join(STAMP))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|stamp| recorded_lake_outputs(&stamp).ok().flatten());
-    fingerprint_with(root, None, &[], outputs.as_ref())
+    let outputs = read_stamp(root).and_then(|stamp| recorded_lake_outputs(&stamp).ok().flatten());
+    hook_fingerprint(root, outputs.as_ref())
+}
+
+fn hook_fingerprint(root: &Path, outputs: Option<&LakeOutputs>) -> Result<String, String> {
+    snapshot_within(root, None, &[], outputs, HOOK_BUDGET).map(|snapshot| snapshot.fingerprint)
 }
 
 /// What Lake writes to the output directories of a custom `buildDir`, as paths relative to the
@@ -682,7 +740,7 @@ pub(crate) struct LakeOutputs {
     pub(crate) native_lib_dir: PathBuf,
     /// The directories Lake resolves module names in: the package `srcDir` and each target's.
     pub(crate) source_roots: Vec<PathBuf>,
-    /// Executables, native libraries and precompiled module libraries, by exact path.
+    /// Executables and native libraries, by exact path.
     pub(crate) files: Vec<PathBuf>,
 }
 
@@ -792,6 +850,8 @@ impl LakeOutputs {
 pub(crate) struct InputSnapshot {
     pub(crate) fingerprint: String,
     files: BTreeMap<PathBuf, u128>,
+    /// Links to something outside the project that is too large to read.
+    pub(crate) unread: Vec<PathBuf>,
 }
 
 impl InputSnapshot {
@@ -816,13 +876,37 @@ impl Fnv {
     }
 
     fn feed(&mut self, bytes: &[u8]) {
-        for byte in (bytes.len() as u64).to_le_bytes().iter().chain(bytes) {
+        self.add(&(bytes.len() as u64).to_le_bytes());
+        self.add(bytes);
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        for byte in bytes {
             self.0 ^= u128::from(*byte);
             self.0 = self
                 .0
                 .wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
         }
     }
+}
+
+/// What a hook reads at most. It runs on every event, also in a repository nobody has reviewed,
+/// so a project over this is reported as not verified instead of being read in full.
+const HOOK_BUDGET: Budget = Budget {
+    entries: 200_000,
+    bytes: 2 * 1024 * 1024 * 1024,
+};
+/// `verify` runs the project's own code, so a limit would protect nothing there.
+const NO_LIMIT: Budget = Budget {
+    entries: usize::MAX,
+    bytes: u64::MAX,
+};
+
+/// How many files and directories to look at, and how many bytes to read.
+#[derive(Clone, Copy)]
+struct Budget {
+    entries: usize,
+    bytes: u64,
 }
 
 /// The input fingerprint, leaving out each file in `excluded` and every file under an excluded
@@ -843,83 +927,176 @@ pub(crate) fn snapshot_with(
     excluded: &[PathBuf],
     lake_outputs: Option<&LakeOutputs>,
 ) -> Result<InputSnapshot, String> {
+    snapshot_within(root, config_path, excluded, lake_outputs, NO_LIMIT)
+}
+
+fn snapshot_within(
+    root: &Path,
+    config_path: Option<&Path>,
+    excluded: &[PathBuf],
+    lake_outputs: Option<&LakeOutputs>,
+    budget: Budget,
+) -> Result<InputSnapshot, String> {
     let canonical =
         fs::canonicalize(root).map_err(|err| format!("resolving {}: {err}", root.display()))?;
     let root = canonical.as_path();
-    let resolve = |paths: &[PathBuf]| {
-        paths
-            .iter()
-            .map(|path| {
-                let absolute = std::path::absolute(path).map_err(|err| err.to_string())?;
-                Ok::<_, String>(crate::verify::canonical_target(&absolute).unwrap_or(absolute))
-            })
-            .collect::<Result<BTreeSet<_>, _>>()
+    let left_out = LeftOut::new(root, excluded, lake_outputs)?;
+    let mut snapshot = Hashing {
+        whole: Fnv::new(),
+        bytes_left: budget.bytes,
     };
-    let excluded = resolve(excluded)?;
-    let built = |path: &Path| {
-        lake_outputs.is_some_and(|outputs| {
-            path.strip_prefix(root)
-                .is_ok_and(|relative| outputs.accounts(root, relative))
+    let mut files = BTreeMap::new();
+    let mut unread = Vec::new();
+    for (path, input) in walk_inputs(root, config_path, lake_outputs, budget.entries)? {
+        if left_out.contains(&path) {
+            continue;
+        }
+        let label = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+        // A configuration that cannot be read is reported by whatever needs it.
+        let optional = config_path.is_none() && label == Path::new(".bluffproof.toml");
+        let digest = snapshot.input(&path, &label, input, optional)?;
+        if input == Input::Unread {
+            unread.push(label.clone());
+        }
+        files.insert(label, digest);
+    }
+    Ok(InputSnapshot {
+        fingerprint: format!("fnv128:{:032x}", snapshot.whole.0),
+        files,
+        unread,
+    })
+}
+
+/// Every input of the project and of what its configuration names, by path.
+fn walk_inputs(
+    root: &Path,
+    config_path: Option<&Path>,
+    lake_outputs: Option<&LakeOutputs>,
+    max_entries: usize,
+) -> Result<Inputs, String> {
+    let mut inputs = Inputs::new();
+    for base in input_paths(root, config_path)? {
+        let walked = |prefix: &Path| {
+            base == root && lake_outputs.is_some_and(|outputs| outputs.walks(prefix))
+        };
+        let include = |relative: &Path| !ignored_path_except(relative, &walked);
+        let left = max_entries.saturating_sub(inputs.len());
+        inputs.extend(walk::walk(root, &base, &include, left)?);
+    }
+    Ok(inputs)
+}
+
+/// The files a snapshot leaves out: reports, and what Lake writes.
+struct LeftOut<'a> {
+    root: &'a Path,
+    excluded: BTreeSet<PathBuf>,
+    lake_outputs: Option<&'a LakeOutputs>,
+}
+
+impl<'a> LeftOut<'a> {
+    fn new(
+        root: &'a Path,
+        excluded: &[PathBuf],
+        lake_outputs: Option<&'a LakeOutputs>,
+    ) -> Result<Self, String> {
+        let resolve = |path: &PathBuf| {
+            let absolute = std::path::absolute(path).map_err(|err| err.to_string())?;
+            Ok(crate::verify::canonical_target(&absolute).unwrap_or(absolute))
+        };
+        Ok(Self {
+            root,
+            excluded: excluded
+                .iter()
+                .map(resolve)
+                .collect::<Result<_, String>>()?,
+            lake_outputs,
         })
-    };
-    let skipped = |file: &Path| {
+    }
+
+    fn contains(&self, file: &Path) -> bool {
+        if self.excluded.is_empty() && self.lake_outputs.is_none() {
+            return false;
+        }
         let target = fs::canonicalize(file).ok();
         [Some(file), target.as_deref()]
             .into_iter()
             .flatten()
-            .any(|path| excluded.iter().any(|dir| path.starts_with(dir)) || built(path))
-    };
-    let files = input_files_from(root, config_path, &|base, relative| {
-        let walked = |prefix: &Path| {
-            base == root && lake_outputs.is_some_and(|outputs| outputs.walks(prefix))
-        };
-        !ignored_path_except(relative, &walked)
-    })?;
-    let mut hash = Fnv::new();
-    let mut digests = BTreeMap::new();
-    for (file, symlink) in files {
-        if !(excluded.is_empty() && lake_outputs.is_none()) && skipped(&file) {
-            continue;
-        }
-        let label = file.strip_prefix(root).unwrap_or(&file);
-        let optional_config = config_path.is_none() && label == Path::new(".bluffproof.toml");
-        let mut digest = Fnv::new();
-        let mut feed = |bytes: &[u8]| {
-            hash.feed(bytes);
-            digest.feed(bytes);
-        };
-        feed(label.as_os_str().as_encoded_bytes());
-        feed(&[u8::from(symlink)]);
-        if symlink {
-            let target = fs::read_link(&file)
-                .map_err(|err| format!("reading link {}: {err}", file.display()))?;
-            feed(target.as_os_str().as_encoded_bytes());
-        }
-        if let Some(path) = regular_input_path(&file, symlink)? {
-            let meta = fs::metadata(&path)
-                .map_err(|err| format!("reading metadata for {}: {err}", path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                feed(&[(meta.permissions().mode() & 0o111) as u8]);
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = meta;
-                feed(&[0]);
-            }
-            match fs::read(&path) {
-                Ok(data) => feed(&data),
-                Err(_) if optional_config => feed(&[]),
-                Err(err) => return Err(format!("reading {}: {err}", path.display())),
-            }
-        }
-        digests.insert(label.to_path_buf(), digest.0);
+            .any(|path| self.excluded.iter().any(|dir| path.starts_with(dir)) || self.built(path))
     }
-    Ok(InputSnapshot {
-        fingerprint: format!("fnv128:{:032x}", hash.0),
-        files: digests,
-    })
+
+    fn built(&self, path: &Path) -> bool {
+        self.lake_outputs.is_some_and(|outputs| {
+            path.strip_prefix(self.root)
+                .is_ok_and(|relative| outputs.accounts(self.root, relative))
+        })
+    }
+}
+
+struct Hashing {
+    /// Over all inputs.
+    whole: Fnv,
+    bytes_left: u64,
+}
+
+impl Hashing {
+    /// Adds one input and returns its own digest.
+    fn input(
+        &mut self,
+        path: &Path,
+        label: &Path,
+        input: Input,
+        optional: bool,
+    ) -> Result<u128, String> {
+        let mut digest = Fnv::new();
+        self.feed(&mut digest, label.as_os_str().as_encoded_bytes());
+        self.feed(&mut digest, &[input as u8]);
+        if input != Input::File {
+            let target = fs::read_link(path)
+                .map_err(|err| format!("reading link {}: {err}", path.display()))?;
+            self.feed(&mut digest, target.as_os_str().as_encoded_bytes());
+        }
+        if input != Input::Unread
+            && let Some(file) = regular_input_path(path, input == Input::Link)?
+        {
+            match open_regular(&file) {
+                Ok(open) => self
+                    .content(&mut digest, &open)
+                    .map_err(|err| format!("reading {}: {err}", file.display()))?,
+                Err(_) if optional => self.feed(&mut digest, &[]),
+                Err(err) => return Err(format!("reading {}: {err}", file.display())),
+            }
+        }
+        Ok(digest.0)
+    }
+
+    fn feed(&mut self, digest: &mut Fnv, bytes: &[u8]) {
+        self.whole.feed(bytes);
+        digest.feed(bytes);
+    }
+
+    /// Adds whether the file is executable, and its bytes.
+    fn content(&mut self, digest: &mut Fnv, mut file: &fs::File) -> std::io::Result<()> {
+        let metadata = file.metadata()?;
+        self.feed(digest, &[(metadata.permissions().mode() & 0o111) as u8]);
+        let mut buffer = vec![0; 64 * 1024];
+        let mut length = 0_u64;
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            length += count as u64;
+            self.bytes_left = self.bytes_left.checked_sub(count as u64).ok_or_else(|| {
+                std::io::Error::other("there is more data to check than a session hook reads")
+            })?;
+            self.whole.add(&buffer[..count]);
+            digest.add(&buffer[..count]);
+        }
+        // The length comes last, because a file can grow while it is read.
+        self.whole.add(&length.to_le_bytes());
+        digest.add(&length.to_le_bytes());
+        Ok(())
+    }
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -930,13 +1107,16 @@ struct SessionBaselines {
 
 fn read_sessions(root: &Path) -> Result<SessionBaselines, String> {
     let path = root.join(SESSION);
-    let Some(source) = read_optional(&path)? else {
+    let Some(source) = ProjectRoot::new(root)
+        .read(&path)
+        .map_err(|err| describe("reading", &path, &err))?
+    else {
         return Ok(SessionBaselines {
             schema_version: STAMP_SCHEMA,
             sessions: BTreeMap::new(),
         });
     };
-    let baselines: SessionBaselines = serde_json::from_str(&source)
+    let baselines: SessionBaselines = serde_json::from_slice(&source)
         .map_err(|err| format!("reading {}: {err}", path.display()))?;
     if baselines.schema_version != STAMP_SCHEMA {
         return Err(format!(
@@ -947,20 +1127,22 @@ fn read_sessions(root: &Path) -> Result<SessionBaselines, String> {
     Ok(baselines)
 }
 
-struct SessionLock(PathBuf);
+struct SessionLock(ProjectRoot);
 
 impl SessionLock {
     fn acquire(root: &Path) -> Result<Self, String> {
-        let path = root.join(SESSION_LOCK);
-        create_dir_all_for(&path)?;
+        let project = ProjectRoot::new(root);
+        let path = Path::new(SESSION_LOCK);
+        let failed = |err| describe("locking", path, &err);
+        project.create_parents(path).map_err(failed)?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self(path)),
+            match project.create_dir(path) {
+                Ok(()) => return Ok(Self(project)),
                 Err(err) if err.kind() == ErrorKind::AlreadyExists && Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(10));
                 }
-                Err(err) => return Err(format!("locking {}: {err}", path.display())),
+                Err(err) => return Err(failed(err)),
             }
         }
     }
@@ -968,7 +1150,7 @@ impl SessionLock {
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
+        let _ = self.0.remove_dir(Path::new(SESSION_LOCK));
     }
 }
 
@@ -984,7 +1166,7 @@ fn write_session(root: &Path, key: &str, source: Option<&str>) -> Result<(), Str
     }
     baselines.sessions.insert(key.to_owned(), current);
     let record = serde_json::to_value(baselines).map_err(|err| err.to_string())?;
-    write_record(&root.join(SESSION), &record)
+    write_record(root, Path::new(SESSION), &record)
 }
 
 fn session_baseline(root: &Path, key: &str) -> Result<Option<String>, String> {
@@ -1003,19 +1185,24 @@ pub(crate) fn prepare_stamp(
     proof_only: bool,
     complete: bool,
 ) -> Result<PreparedStamp, String> {
+    let project = ProjectRoot::new(root);
     let path = root.join(STAMP);
-    if path.is_dir() {
-        return Err(format!(
-            "verification stamp destination is a directory: {}",
-            path.display()
-        ));
+    match project.entry(&path) {
+        Ok(Entry::Dir) => {
+            return Err(format!(
+                "verification stamp destination is a directory: {}",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(err) => return Err(describe("writing", &path, &err)),
     }
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|err| err.to_string())?
         .as_secs();
     Ok(PreparedStamp {
-        staged: StagedRecord::new(path)?,
+        staged: StagedRecord::new(project, &path)?,
         proof_only,
         complete,
         timestamp,
@@ -1057,52 +1244,47 @@ impl PreparedStamp {
     }
 }
 
+/// A record written to a new name beside its destination, so no reader sees half of it.
 struct StagedRecord {
     file: fs::File,
     paths: RecordPaths,
 }
 
 struct RecordPaths {
+    project: ProjectRoot,
     destination: PathBuf,
     temporary: PathBuf,
 }
 
 impl Drop for RecordPaths {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.temporary);
+        let _ = self.project.remove_file(&self.temporary);
     }
 }
 
 impl StagedRecord {
-    fn new(destination: PathBuf) -> Result<Self, String> {
+    fn new(project: ProjectRoot, destination: &Path) -> Result<Self, String> {
+        let staging = |err| describe("staging", destination, &err);
         let temporary = destination.with_extension(format!(
             "tmp-{}-{}",
             std::process::id(),
             NEXT_STAMP.fetch_add(1, Ordering::Relaxed)
         ));
-        create_dir_all_for(&temporary)?;
-        let file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)
-            .map_err(|err| format!("staging {}: {err}", destination.display()))?;
+        project.create_parents(destination).map_err(staging)?;
+        let file = project.create_new(&temporary).map_err(staging)?;
         let staged = Self {
             paths: RecordPaths {
-                destination,
+                project,
+                destination: destination.to_path_buf(),
                 temporary,
             },
             file,
         };
-        let destination = &staged.paths.destination;
-        if let Ok(metadata) = fs::symlink_metadata(destination)
-            && metadata.is_file()
-        {
+        if let Ok(Entry::File { mode, .. }) = staged.paths.project.entry(destination) {
             staged
                 .file
-                .set_permissions(metadata.permissions())
-                .map_err(|err| {
-                    format!("preserving permissions of {}: {err}", destination.display())
-                })?;
+                .set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(|err| describe("preserving permissions of", destination, &err))?;
         }
         Ok(staged)
     }
@@ -1112,17 +1294,31 @@ impl StagedRecord {
         let result = file.write_all(contents);
         drop(file);
         result
-            .and_then(|()| fs::rename(&paths.temporary, &paths.destination))
-            .map_err(|err| format!("writing {}: {err}", paths.destination.display()))
+            .and_then(|()| paths.project.rename(&paths.temporary, &paths.destination))
+            .map_err(|err| describe("writing", &paths.destination, &err))
     }
 }
 
+/// Writes a file at a path the user gave, such as a report.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
-    StagedRecord::new(path.to_path_buf())?.persist(contents)
+    create_dir_all_for(path)?;
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| describe("writing", path, &"it names no file"))?;
+    StagedRecord::new(ProjectRoot::new(dir), &dir.join(name))?.persist(contents)
 }
 
-fn write_record(path: &Path, record: &Value) -> Result<(), String> {
-    write_atomic(path, format!("{record}\n").as_bytes())
+/// Writes one of Bluffproof's own files in the project, never through a link.
+pub(crate) fn write_in_project(root: &Path, path: &Path, contents: &[u8]) -> Result<(), String> {
+    StagedRecord::new(ProjectRoot::new(root), &root.join(path))?.persist(contents)
+}
+
+fn write_record(root: &Path, path: &Path, record: &Value) -> Result<(), String> {
+    write_in_project(root, path, format!("{record}\n").as_bytes())
 }
 
 /// The stamp field recording the `LakeOutputs` of a custom `buildDir`. Lake rewrites the files
@@ -1239,7 +1435,7 @@ impl StampLakeOutputs {
 /// records, or `None` when that record is malformed.
 fn stamp_fingerprint(root: &Path, stamp: &Value) -> Option<String> {
     let outputs = recorded_lake_outputs(stamp).ok()?;
-    fingerprint_with(root, None, &[], outputs.as_ref()).ok()
+    hook_fingerprint(root, outputs.as_ref()).ok()
 }
 
 /// The `LakeOutputs` a stamp records, `Ok(None)` when it records none, or `Err` when the record
@@ -1268,11 +1464,13 @@ fn verifier() -> Value {
     json!({"version": env!("CARGO_PKG_VERSION"), "rules": STAMP_RULES})
 }
 
+fn read_stamp(root: &Path) -> Option<Value> {
+    let bytes = ProjectRoot::new(root).read(Path::new(STAMP)).ok()??;
+    serde_json::from_slice(&bytes).ok()
+}
+
 fn stamp_matches(root: &Path, require_suites: bool) -> bool {
-    let Some(stamp) = fs::read(root.join(STAMP))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-    else {
+    let Some(stamp) = read_stamp(root) else {
         return false;
     };
     let current = stamp_fingerprint(root, &stamp);
@@ -1286,6 +1484,23 @@ fn stamp_matches(root: &Path, require_suites: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hook_says_what_is_too_much_to_read() {
+        let project = tempfile::tempdir().expect("create project");
+        let root = project.path();
+        fs::write(root.join("one.rs"), "12345").expect("write input");
+        fs::write(root.join("two.rs"), "12345").expect("write input");
+        let within = |entries, bytes| {
+            snapshot_within(root, None, &[], None, Budget { entries, bytes })
+                .map(|snapshot| snapshot.fingerprint)
+        };
+        assert_eq!(within(2, 10), fingerprint(root));
+        let err = within(1, 10).expect_err("too many files");
+        assert!(err.contains("more than 1 files and directories"), "{err}");
+        let err = within(2, 9).expect_err("too much data");
+        assert!(err.contains("more data to check than"), "{err}");
+    }
 
     #[test]
     fn stamp_matches_only_complete_verification_of_current_inputs() {

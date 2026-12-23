@@ -1,6 +1,6 @@
-# Rust SemVer Caret Example
+# Rust: caret version matching
 
-Standalone Rust crate and Lean 4 formal specification checking Cargo caret version matching (`^M.m.p`) between the `semver` crate and `Specs.SemverCaret`.
+This example checks how the `semver` crate matches Cargo caret requirements (`^M.m.p`) against a hand-written spec and its model in `formal/Specs/SemverCaret.lean`. It also holds [a caught bluff](#a-caught-bluff): code with a bug that its own tests miss.
 
 ## Files
 
@@ -33,7 +33,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 bluffproof verify --require-suites
 ```
 
-`bluffproof verify` builds the oracle with `lake`, runs `cargo test` with `BLUFFPROOF_ORACLE_BIN` pointing at it, and fails if the suite never calls the oracle.
+`bluffproof verify` builds the oracle with `lake`, runs `cargo test` with `BLUFFPROOF_ORACLE_BIN` pointing at it, and compares every output that the suite writes to `BLUFFPROOF_PARITY_REPORT` with the oracle's own answer. It fails when the suite reports fewer than 100 distinct inputs.
 
 ## A caught bluff
 

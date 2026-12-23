@@ -2,25 +2,54 @@
 
 | Command | Purpose |
 |---|---|
+| `bluffproof guide` | Print the guide for coding agents, for this version |
 | `bluffproof verify` | Run the Lean stages and the oracle parity suites |
-| `bluffproof init` | Scaffold a spec from a prose Markdown document or, with `--bdd` or `--from`, a Gherkin feature, with its Lean modules and a parity test |
-| `bluffproof compile` | Generate Lean types, examples, rule stubs and parity tests from `specs/*.feature.md` and `specs/*.feature` |
+| `bluffproof init` | Create a spec with its Lean modules and a parity test: a Gherkin feature with `--bdd` or `--from`, otherwise a hand-written spec |
+| `bluffproof compile` | Generate Lean types, examples, rule stubs and parity tests from `specs/*.feature.md`, `specs/*.feature` and the listed [OpenSpec capabilities](../guides/openspec.md) |
+| `bluffproof diff` | List what changed in specs, theorem statements and verification settings since a base commit |
+| `bluffproof check-approved` | Check that specs, proofs, oracle tests and build settings are those of an approved commit |
+| `bluffproof plan` | Say which packages a change needs a proof or a comparison for, without starting Lean |
 | `bluffproof agents` | Install or check the rules, skills and hooks for Claude Code, Codex and Antigravity |
 | `bluffproof hook` | Answer one lifecycle event from a coding agent |
 | `bluffproof toolchain` | Install the Lean toolchain pinned in `formal/lean-toolchain` |
 | `bluffproof doctor` | Report on the toolchain, `.bluffproof.toml`, the oracle and each suite |
 
-`bluffproof help verify` prints the same text as `bluffproof verify --help`.
+`bluffproof help <command>` prints the same text as the `--help` option of that command. A
+mistyped command or option exits 2 and names the closest match, as in
+`unknown subcommand 'verfiy'. Did you mean 'verify'?` Options take their value as the next
+argument, `--lang ts`. An argument that is not valid UTF-8 exits 2 as well.
 `bluffproof --version` prints the version.
+
+On this page, what applies to a Gherkin feature applies to a listed OpenSpec capability too. The
+[glossary](glossary.md) explains the other terms.
 
 Settings resolve in one order everywhere: a command-line flag overrides
 [`.bluffproof.toml`](config.md), which overrides the built-in default.
 
+## guide
+
+<!-- output: bluffproof guide --help -->
+```text
+Print the guide for coding agents: when to use Bluffproof, each step with a worked example,
+proofs that work, common failures, and what a human has to approve.
+
+USAGE
+  bluffproof guide
+
+OPTIONS
+  -h, --help  Print help
+
+The guide is part of this binary, so it fits this version and needs no network.
+```
+
+It prints [agent_guide.md](../../crates/bluffproof/src/agent_guide.md) as Markdown.
+
 ## Project root
 
-`verify`, `toolchain` and `doctor` work on the nearest directory, starting from the current
+`verify`, `toolchain`, `doctor` and `diff` work on the nearest directory, starting from the current
 one and walking up, that contains `formal/lakefile.toml`, a regular `specs/` directory
-with at least one regular `.feature` or `.feature.md` file, or `.git`.
+with at least one regular `.feature` or `.feature.md` file, a `.bluffproof.toml` with an
+`[openspec]` table, or `.git`.
 `.bluffproof.toml`, `formal/`, `.elan/` and `.venv/` are all looked up there.
 
 `init`, `compile` and `agents` use the current directory when it holds
@@ -28,10 +57,15 @@ with at least one regular `.feature` or `.feature.md` file, or `.git`.
 otherwise fall back to the same walk. `hook` starts the walk from the directory in the
 agent's payload.
 
+`check-approved` takes the closest package at or above the current directory from the approved
+commit, not from the disk. `plan` looks at every package of the repository.
+
 ## verify
 
 <!-- output: bluffproof verify --help -->
 ```text
+Check the Lean proofs and run the oracle parity suites.
+
 USAGE
   bluffproof verify [options]
 
@@ -41,63 +75,69 @@ OPTIONS
   --spec <filter>          Match Lean module names by substring
   --require-suites         Fail if no oracle parity suites are selected
   --proof-only             Verify Lean proofs and skip oracle parity
+  --fresh                  Build in a new directory and trust no existing formal/.lake
+  --no-cache               Check the proofs even when they passed before for the same files
+  --proof-cache <dir>      Accept saved proofs from this trusted directory, also in CI
+  --save-proofs <dir>      Save the proofs of a passing --fresh run for --proof-cache
   --format <format>        Render human, json, markdown, or pr-comment (default: human)
   --pr-comment             Alias for --format pr-comment
   --comment-marker <text>  Set the sticky PR comment marker
   --output <path>          Write the rendered report to a file
   --json-output <path>     Also write the JSON report to a file
   --github-output <path>   Append verification outputs for GitHub Actions
+  --github-annotations     Also mark the failing lines in a GitHub Actions run
   -h, --help               Print help
 
+FAST CHECKS
+  While you edit one spec, --proof-only --spec <Name> skips the suites and audits
+  that spec alone. It does not replace a full run: finish with --require-suites.
+
 EXAMPLES
-  bluffproof verify --proof-only
+  bluffproof verify --proof-only --spec RateLimit
+  bluffproof verify --require-suites
   bluffproof verify --suite rust --suite python --require-suites
   bluffproof verify --format markdown --output verification.md
 
 EXIT CODES
-  0  Success
-  1  Verification, setup, or output failed
-  2  Invalid arguments, invalid config, or missing Lean tools
+  0   Success
+  1   Unexpected error, such as a file that cannot be written
+  2   Invalid arguments, config or feature, or missing Lean tools
+  10  Generated files are out of date, or edited code no longer fits the feature
+  11  A Lean file does not build, or a rule is not proved
+  12  The model disagrees with a scenario
+  13  Parity failed: the implementation differs, or a suite did not check it
+  14  diff --fail-on-weakening found something removed, changed or loosened
+  15  check-approved found a protected file that differs
 ```
 
 ### Choosing what runs
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--proof-only` | off | Run Forbidden Scan, Lake Build of every library and executable the Lake configuration declares, Kernel Check and Axiom Audit. With compiled features in `specs/`, the scenario replay also runs. Skip suite discovery and execution while still reading `.bluffproof.toml` and validating any `--suite` names. A passing run prints `Lean proofs passed. Oracle parity skipped.` |
-| `--require-suites` | off, or `require_suites` from the config | Fail with exit 1 when no suite is selected. |
+| `--proof-only` | off | Run Forbidden Scan, Lake Build of every library and executable the Lake configuration declares, Kernel Check and Axiom Audit. With Gherkin features in `specs/`, the scenario replay also runs. Skip suite discovery and execution while still reading `.bluffproof.toml` and validating any `--suite` names. A passing run prints `Lean proofs passed. Oracle parity skipped.` |
+| `--require-suites` | off, or `require_suites` from the config | Fail with exit 13 when no suite is selected, or when `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` names a binary other than the oracle this run built. |
 | `--suite <name>` | every configured suite | Run only the named `[suites.<name>]` table. Repeatable. |
-| `--config <path>` | `.bluffproof.toml` in the project root | Read this config file instead. A missing default file is fine. A missing `--config` file is an error. |
-| `--spec <filter>` | every spec module | Run Kernel Check and Axiom Audit, and count theorems, only for modules whose name (`Specs.TokenBucket`) or file stem (`TokenBucket`) contains `<filter>`, case-insensitively. The Forbidden Scan still covers every file and Lake still builds every module. |
+| `--config <path>` | `.bluffproof.toml` in the project root | Read this config file instead. A missing default file is fine. A missing `--config` file is an error, and so is one that is a symbolic link or larger than 1 MiB. |
+| `--spec <filter>` | every spec module | Report and count theorems only for modules whose name (`Specs.TokenBucket`) or file stem (`TokenBucket`) contains `<filter>`, case-insensitively. Kernel Check covers those modules and what they import. The Forbidden Scan still covers every file, Lake still builds every module, and the Axiom Audit still rejects forbidden declarations in every module the oracle imports. |
+
+While you edit one spec, `bluffproof verify --proof-only --spec <Name>` is the fastest check:
+it skips the suites and audits that spec alone. A full `bluffproof verify --require-suites` is
+still required before you finish, because the narrow run says nothing about your
+implementation or the other specs.
 
 `--proof-only` and `--require-suites` together are rejected with exit 2:
 `--proof-only conflicts with --require-suites`. `require_suites = true` in the config is
 ignored under `--proof-only`.
 
-Every suite that runs must reach a minimum through `BLUFFPROOF_ORACLE_BIN`, or it fails
-Oracle Parity even when its tests pass:
-
-- With compiled features, each feature the suite covers needs one non-error reply to
-  requests that name its full slug, such as `01-clamp`, and one matching suite-reported
-  comparison in `BLUFFPROOF_PARITY_REPORT`, for every scenario row plus the generated
-  inputs. When every field is a boolean, an enum, or an object of those, and there are at
-  most 1,000 combinations, the generated inputs are those combinations, each once.
-  Otherwise the suite generates 1,000 inputs. The comparisons must cover every scenario
-  row. A small finite feature must also cover every combination, so a repeated input
-  cannot stand in for a missing cell. Any other feature must cover at least 16 distinct
-  inputs, or every input the schema can express when it has fewer. A suite with a `spec` key
-  covers that feature only. When compiled features are present, a run without `--suite`
-  must cover every selected feature across its suites, and under `--spec` a `--suite` run
-  must still cover the selected features.
-- Otherwise the suite needs at least 100 non-error replies in total.
-
-With compiled features, `verify` also refuses to start the suites while a generated parity
-test's adapter still names `SCENARIOS`, with
+Every suite that runs must exit 0, call the oracle and show enough comparisons, or it fails Oracle
+Parity even when its tests pass. [Parity evidence](evidence.md#what-a-suite-must-show) has the
+minimums. A parity test whose adapter is still the generated placeholder stops the run before any
+suite starts, with
 ``<path> uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``
-`compile --check` and `--proof-only` skip this check.
+`compile --check` and `--proof-only` skip that check.
 
-`--require-suites` governs only the case where no suite is selected at all: without it,
-such a run passes on the Lean stages alone.
+`--require-suites` does not change these minimums. Without it, a run with no suite passes on
+the Lean stages alone, and a run may use an oracle override that matches no source.
 
 `--suite` needs a `[suites]` table. With automatic detection there is nothing to select,
 and `verify` stops with `--suite requires at least one configured suite`. An unknown name
@@ -105,8 +145,47 @@ stops it with `unknown suite "<name>"; configured suites: <list>`. Both exit wit
 
 `--spec` filters Lean modules, while the `spec` key of a suite table sets `BLUFFPROOF_SPEC`
 and scopes that suite to one feature. When `--suite` selects a suite whose `spec` names
-a compiled feature excluded by `--spec`, `verify` fails before running any suites. Without
+a Gherkin feature excluded by `--spec`, `verify` fails before running any suites. Without
 `--suite`, suites whose `spec` names an excluded feature are skipped.
+
+### Building from clean
+
+Lake keeps a build file when the trace next to it fits, and does not notice when the file itself
+was replaced. Whoever can write to `formal/.lake` can therefore plant a compiled module or an
+oracle. `--fresh` copies the Lean sources and specs to a new temporary directory and builds
+there. It neither reads nor deletes `formal/.lake`, a custom `buildDir`, or the `.lake` of a
+package that `formal/` requires, and it does not use Lake's artifact cache or a toolchain in the
+project's `.elan/`. The suites still run in the project, with the new oracle. A symlink among the
+copied files is an error. Expect the time of a first build. Only
+the record of a passed run for the agent hooks, `bluffproof-verified.json`, is written to
+`formal/.lake`.
+
+`--fresh` does not cover what your test runner built before: see
+[Coding agents in a pipeline](../guides/agent-pipelines.md#build-directories).
+
+### Proof cache
+
+When the specs, the Lean files and the tools are the same as in a run that passed, `verify` skips
+the Lake Build, the Kernel Check and the Axiom Audit. The Forbidden Scan, the scenario replay and
+the parity suites always run. The report says so in a `Proof cache:` line and in the `proofCache`
+object, and it also gives the reason when an entry was ignored.
+[How the cache works](../explanation/how-it-works.md#proof-cache) says what it is worth.
+
+| Run | Cache |
+|---|---|
+| On your computer | Reads and writes `$XDG_CACHE_HOME/bluffproof/proofs`, by default `~/.cache/bluffproof/proofs` |
+| `CI` is set, and neither empty, `0` nor `false` | None |
+| `--fresh` | None |
+| `--proof-cache <dir>`, or `BLUFFPROOF_PROOF_CACHE=<dir>` | Reads only `<dir>`, also in CI and with `--fresh` |
+| `--no-cache` | None, whatever the environment says |
+| `--fresh --save-proofs <dir>` | Checks everything and then writes to `<dir>` |
+
+`--save-proofs` keeps the oracle and the compiled modules with the result, about 125 MB for a small
+project, so that `--proof-cache` works where nothing was built. It fails when it cannot save. A run
+with `--spec` can use a cached result, but never stores one. No cache directory may be inside the
+project's repository.
+
+A directory keeps the 256 keys used last and at most 4 GB. You can delete it at any time.
 
 ### Output
 
@@ -118,6 +197,7 @@ a compiled feature excluded by `--spec`, `verify` fails before running any suite
 | `--output <path>` | none | Also write the rendered report to `<path>`, creating parent directories. |
 | `--json-output <path>` | none | Also write the JSON report to `<path>`, whatever `--format` is. |
 | `--github-output <path>` | none | Append `name=value` lines for GitHub Actions to `<path>`, usually `"$GITHUB_OUTPUT"`. |
+| `--github-annotations` | off | Also print GitHub workflow commands on stderr, which mark the failing feature and Lean lines in a pull request. At most 10. |
 
 The rendered report always goes to stdout as well.
 
@@ -170,17 +250,10 @@ before it renders the result, so a stamp that cannot be written turns the run in
 failure with `Failed stage: Stamp`, instead of a `PASSED` report without a stamp. The
 `Proofs`, `Corpus` and `Parity` fields still show `passed` for the stages that passed. A run
 narrowed by `--spec`, `--suite` or `--config` keeps an existing complete stamp that still
-matches the files, and otherwise writes one with `"complete": false`. The fingerprint
-hashes the content, symbolic link targets and Unix execute bits (`mode & 0o111`) of the
-project's files, reads the
-`--config <path>` file and its suite paths when given, and is taken after the report files
-are written. The `--output`, `--json-output` and `--github-output` files do not count as
-inputs that changed during the run. When `formal/lake-manifest.json` is missing and
-`formal/lakefile.toml` requires no packages, `verify` writes an empty manifest before the
-first fingerprint. [Coding agents](../guides/agents.md#the-verification-stamp) lists what
-the fingerprint covers.
+matches the files, and otherwise writes one with `"complete": false`. [The verification stamp](hooks.md#the-verification-stamp) lists what it covers and when it goes
+stale.
 
-`human` output on this repository with `--proof-only`:
+`human` output on this repository with `--proof-only`, shortened:
 
 ```text
 bluffproof verify PASSED: 36/36 specs, 316 theorems, 139 examples (leanprover/lean4:v4.36.0)
@@ -189,9 +262,18 @@ bluffproof verify PASSED: 36/36 specs, 316 theorems, 139 examples (leanprover/le
 Lean proofs passed. Oracle parity skipped.
 ```
 
-A failed run adds a `Failed stage:` line under the header, a `Counterexample` section when
-the suite output contains one, and the stage or suite log. See
-[Failure evidence](../explanation/how-it-works.md#failure-evidence).
+The first line counts spec modules, public theorems and `example` declarations. The next one groups
+the [checks](stages.md):
+
+| Field | Covers |
+|---|---|
+| `Proofs` | Forbidden Scan, Spec Discovery, Lake Build, Kernel Check and Axiom Audit |
+| `Corpus` | The scenario replay on the built oracle. Without a Gherkin feature, it repeats the result of Lake Build, which checks every `example`. |
+| `Parity` | Oracle Parity, with an `[ok]` or `[FAIL]` line per suite. A passing line counts the `suite-reported comparisons` that matched the oracle. |
+
+A failed run adds a `Failed stage:` line, a `Counterexample` section when the suite output contains
+one, and the stage or suite log. [Parity evidence](evidence.md#how-the-report-finds-a-counterexample)
+says how the counterexample is found.
 
 `--github-output` writes these keys.
 
@@ -205,24 +287,35 @@ the suite output contains one, and the stage or suite log. See
 | `axiom-free` | Spec modules whose public and private theorems use no axiom at all |
 | `oracle-suites` | Suites that ran |
 | `failed-suites` | Suites that failed |
+| `decision` | `passed`, `failed`, `not_checked` or `error`. See [Decision](json-report.md#decision). |
+| `comparisons` | Times a passing suite compared the implementation with the oracle |
 | `report-path` | The `--output` path, or empty |
 
 ### JSON report
 
-`--format json` and `--json-output` write one object with `camelCase` keys.
+`--format json` and `--json-output` write one object with `camelCase` keys. It starts with
+`schemaVersion`, `decision`, `passed`, `failedStage`, `diagnostics`, `nextAction` and `logPath`, which
+[JSON reports](json-report.md) describes. The other fields are:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `passed` | bool | Overall result |
 | `toolchain` | string | Contents of `formal/lean-toolchain` |
+| `toolchainPath` | string | The directory of the Lean installation that checked the proofs, or the path of `lake` when the run ended before that. Omitted when there was none. |
+| `toolchainInProject` | bool | `true` when that installation is in the Git repository, and omitted otherwise. Whoever can change the project can then make it accept any proof. `--fresh` refuses it. |
 | `specsTotal`, `specsPassed` | number | Spec modules discovered and passed |
 | `theoremsVerified`, `examplesVerified` | number | Audited public theorems and `example` declarations |
+| `comparisons` | number | How often a passing suite compared the implementation with the oracle, over all suites. |
 | `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `oracleParity` | string | `pending`, `passed` or `failed` |
-| `bddScenarios` | string | The replay of every scenario through the built oracle. Present only once the replay has run, so it is missing without compiled features or after an earlier stage failed. |
+| `bddScenarios` | string | The replay of every scenario through the built oracle. Present only once the replay has run, so it is missing without Gherkin features or after an earlier stage failed. |
 | `oracleOverride` | string | Present only when Oracle Parity ran a binary named by `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. The note `verify` also prints as a warning, such as `BLUFFPROOF_ORACLE_BIN=<path>, source not checked: Bluffproof did not build this binary and cannot tell which source built it`. |
-| `failureExcerpt` | string or null | The log of the first failure |
-| `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
-| `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, and `comparisonMode`: `suite_reported` for a compiled feature, with `suiteReportedComparisons` counting the report lines that matched the oracle, or `suite_assertions` when only the suite's own assertions compared the replies. |
+| `warnings` | array | What to look at although the run does not fail for it, one text each, such as `<path>:<line>: this code catches every error, ...` for a parity adapter. Omitted when there is none. |
+| `openspec` | object | Present when the project has OpenSpec capabilities. `capabilities` and `unverifiedCapabilities` split them by whether this run covered them, `changes` lists the changes applied and `pendingChanges` the active ones that were not. |
+| `proofCache` | object | Present when the run looked for its proofs in a [cache](#proof-cache). With `used` `true`, `lakeBuild`, `kernelCheck`, `axiomAudit` and `axioms` are the results of an earlier run. `stored` says whether this run recorded its own. `source` is `local` or `trusted`, `key` names the proofs, and `note` says why the cache was not used or not written. |
+| `notRun` | object | Present when `--spec` or `--suite` left something out. `specs` and `suites` list the names. |
+| `failureExcerpt` | string or null | The start and end of the log of the first failure |
+| `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed`, `comparisons` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
+| `omitted` | object | How many entries a failed run left out of `specs`, `diagnostics`, `suites` or `warnings` to stay short, such as `{"specs": 30}`. Omitted when none. |
+| `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, `suiteReportedComparisons`, the report lines that agreed with the oracle, and `comparisonMode`, which is `suite_reported`. Reports from earlier versions can hold `suite_assertions`. |
 | `totalDurationMs` | number | Wall time. Omitted when unknown. |
 | `commitSha`, `runUrl` | string | Footer links. Omitted when unknown. |
 
@@ -239,20 +332,39 @@ the suite output contains one, and the stage or suite log. See
 | `BLUFFPROOF_ORACLE_BIN` | A shim that records calls and replies while running the real oracle |
 | `LEAN_ORACLE_BIN` | The same shim, for harnesses written against the old name |
 | `BLUFFPROOF_SPEC` | The suite's `spec` key, when set |
-| `BLUFFPROOF_PARITY_REPORT` | A file where generated parity tests append one `{"spec":"<slug>","input":<input>,"actual":<actual>}` JSON line per comparison, for `verify` to check against the recorded oracle replies |
+| `BLUFFPROOF_PARITY_REPORT` | A file where parity tests append one `{"spec":"<slug>","harness":"<language>","input":<input>,"actual":<actual>}` JSON line per comparison, for `verify` to check against the oracle. Only generated tests set `harness`; a line that has it needs the start and end lines those tests write. |
+| `BLUFFPROOF_PARITY_RUN` | A value that is new for each suite in each run. A generated parity test repeats it in its first and last line in the report, so `verify` knows that the test finished. |
+| `BLUFFPROOF_PARITY_INPUTS` | A JSON file with, for each sampled feature, the `inputs` the suite must compare and the `nats` and `strings` its generator should favour. See [Which inputs are compared](evidence.md#which-inputs-are-compared). |
+| `BLUFFPROOF_PARITY_FAILURES` | A file where a parity test appends one `{"spec":"<slug>","input":<input>}` JSON line for a shrunk input that failed, for `verify` to save in `specs/corpus/<slug>.jsonl` |
 | `PATH` | The suite's `env.PATH` when set. Otherwise the Lean `bin` directory and `.venv/bin` from the project root, then the inherited `PATH`. |
 | `ELAN_HOME` | The elan directory `verify` found, unless the suite's `env` sets it |
 
-Values from the suite's `env` table are applied first, then `spec` sets `BLUFFPROOF_SPEC` over any `env.BLUFFPROOF_SPEC`. `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `BLUFFPROOF_PARITY_REPORT`, `__BLUFFPROOF_REAL_ORACLE` and `__BLUFFPROOF_ORACLE_REPLIES` cannot be overridden.
+Values from the suite's `env` table are applied first, then `spec` sets `BLUFFPROOF_SPEC` over any `env.BLUFFPROOF_SPEC`. `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `BLUFFPROOF_PARITY_REPORT`, `BLUFFPROOF_PARITY_INPUTS`, `BLUFFPROOF_PARITY_FAILURES`, `BLUFFPROOF_PARITY_RUN`, `__BLUFFPROOF_REAL_ORACLE` and `__BLUFFPROOF_ORACLE_REPLIES` cannot be overridden.
+
+A generated parity test also reads `BLUFFPROOF_PARITY_SEED`, a whole number below 2^32 that
+`verify` passes on when it is set. A failing test prints the seed that repeats its run.
 
 ## init
 
 <!-- output: bluffproof init --help -->
 ```text
+Scaffold a spec, its Lean module, and a parity test.
+
 USAGE
-  bluffproof init <slug> [--lang rust|ts|python] [--bdd] [--no-agents]
-  bluffproof init --name <slug> [--lang rust|ts|python] [--bdd] [--no-agents]
-  bluffproof init --from <feature> [--lang rust|ts|python] [--no-agents]
+  bluffproof init <slug> [options]
+  bluffproof init --from <feature> [options]
+
+OPTIONS
+  --name <slug>     Name the spec, like the <slug> argument
+  --bdd             Start from a Gherkin feature in specs/<slug>.feature.md
+  --from <feature>  Copy an existing Gherkin feature into specs/ and compile it
+  --lang <lang>     Write the parity test in rust, ts, or python (default: rust)
+  --no-agents       Skip the agent rules, skills, and hooks
+  -h, --help        Print help
+
+EXAMPLES
+  bluffproof init 01-rate-limit --bdd --lang ts
+  bluffproof init --from docs/rate-limit.feature
 ```
 
 | Flag | Effect |
@@ -265,7 +377,7 @@ USAGE
 ### Gherkin scaffold
 
 With `--bdd` or `--from`, `init` writes the feature with the same never-overwrite rule as
-the prose Markdown path. `bluffproof init 01-clamp --bdd` writes this starter as
+a hand-written spec. `bluffproof init 01-clamp --bdd` writes this starter as
 `specs/01-clamp.feature.md`:
 
 ```markdown
@@ -294,9 +406,9 @@ keeps a single feature format per `<slug>` filename.
 When the project root has no `Cargo.toml`, `package.json` or
 `pyproject.toml`, it writes a minimal one for `--lang`, with `Cargo.lock` and an empty
 `src/lib.rs` for Rust. Then it runs [compile](#compile) on the feature, which also
-installs the agent files. It prints nothing on success.
-[Writing a spec](../guides/writing-a-spec.md) describes the feature syntax and every
-generated file.
+installs the agent files. On success it prints the files it created or updated and the next
+step.
+[Write a spec](../guides/writing-a-spec.md) continues from there.
 
 ### Slug of a copied feature
 
@@ -306,20 +418,23 @@ generated file.
 |---|---|---|
 | Present | Omitted | The `@slug` value |
 | Present | The same value | The `@slug` value |
-| Present | A different value | None. `init` exits 1 with `the requested slug differs from @slug(<slug>)`. |
+| Present | A different value | None. `init` exits 2 with `the requested slug differs from @slug(<slug>)`. |
 | Absent | Given | The argument, which overrides the source file name |
 | Absent | Omitted | The source file name without `.feature.md`, `.feature.markdown`, `.feature`, `.md` or `.markdown` |
 
 The feature lands in `specs/<slug>.feature.md` for Markdown inputs or
 `specs/<slug>.feature` for classic `.feature` inputs.
 
-### Markdown scaffold
+### Hand-written scaffold
 
-Without `--bdd` or `--from`, `init` writes a prose Markdown spec, `specs/<slug>.md`, and a
-hand-written starter Lean module that `compile` never touches. `--lang` defaults to `rust`. `ts` writes the starter test for vitest, `python` for pytest
+Without `--bdd` or `--from`, `init` writes a [hand-written spec](../guides/handwritten-specs.md):
+`specs/<slug>.md` and a starter Lean module that `compile` never touches. `--lang` defaults to `rust`. `ts` writes the starter test for vitest, `python` for pytest
 and `rust` for `cargo test`. Each starter test sends the 100 values 0 to 98 and
-`9007199254740991` to the oracle in one process and compares the replies with a starter
-`evaluate` that returns its input, which meets the 100-reply minimum of Oracle Parity. `init` writes the spec document, the Lean model and check
+`9007199254740991` to the oracle in one process, compares the replies with a starter
+`evaluate` that returns its input, and reports each comparison in `BLUFFPROOF_PARITY_REPORT`,
+which meets the 100-input minimum of Oracle Parity. It fails when the oracle does not answer
+in time, and names the input. The starter model rejects an output above `9007199254740991`.
+`init` writes the spec document, the Lean model and check
 modules, and a starter parity test, and creates `formal/` with its toolchain pin, lakefile,
 `OracleWire.lean`, `Specs.lean` and `Main.lean` when they are missing. It never overwrites
 a file. When `Specs.lean` or `Main.lean` already exists, it prints the lines to add under
@@ -338,22 +453,42 @@ is given.
 
 <!-- output: bluffproof compile --help -->
 ```text
+Generate Lean types, examples, rule stubs, and parity tests from Gherkin features and the
+OpenSpec capabilities listed in .bluffproof.toml.
+
 USAGE
-  bluffproof compile [--check] [<feature>...] [--lang rust|ts|python] [--no-agents] [--force-tests]
+  bluffproof compile [<feature>...] [options]
+
+ARGUMENTS
+  <feature>...  Compile only these features (default: every feature in specs/ and listed capability)
+
+OPTIONS
+  --check            Write nothing and exit 10 when a generated file is out of date
+  --lang <lang>      Also write a parity test in rust, ts, or python
+  --force-tests      Replace whole parity tests, including the evaluate you connected
+  --no-agents        Skip the agent rules, skills, and hooks
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help
+
+Models and proofs you wrote are kept. When one no longer fits the feature, compile
+exits 10 and names the lines to change.
 ```
 
 `compile` discovers every `specs/*.feature.md` and `specs/*.feature` file in the project
-root, or parses only the Gherkin feature files you name (treating `.feature.md`, `.md` and
+root and every capability listed under [`[openspec]`](config.md#keys), or parses only the Gherkin feature files you name (treating `.feature.md`, `.md` and
 `.markdown` as Cucumber Markdown, and `.feature` as classic Gherkin), and for each one:
 
 - rewrites the `-- BEGIN GENERATED TYPES`, `-- BEGIN GENERATED WIRE` and
   `-- BEGIN GENERATED EXAMPLES` blocks of `formal/Specs/<Module>.lean`, or creates the
   module with a stub `evaluate` between the types and wire blocks. Each `example` is proved
-  by `first | decide | (simp [evaluate]; done) | rfl`. A module from an earlier release,
-  with one `TYPES AND WIRE` block and `evaluate` in a `mutual` block, moves to this layout.
+  by `first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)`.
+  A module from an earlier release, with one `TYPES AND WIRE` block and `evaluate` in a `mutual` block, moves to this layout.
 - appends a `rule_<n>_<title>` theorem stub, proved by `sorry`, for each `Rule:` without a
   matching theorem, one named `rule_<n>_<title>` or placed right under a
-  `-- Rule <n>: <title>` comment, and keeps every other line outside the blocks
+  `-- Rule <n>: <title>` comment
+- refreshes the stub `evaluate` and removes the stubs of rules that are gone, while they are
+  still exactly what `compile` wrote. It keeps every other line outside the blocks. See
+  [Placeholders and edited code](#placeholders-and-edited-code).
 - rewrites `formal/Specs/<Module>Check.lean` with a `#print axioms` line per theorem
 - adds the module's imports to `formal/Specs.lean` and its dispatch arm to
   `formal/Main.lean`, then rewrites both in their generated form, without other lines.
@@ -367,11 +502,40 @@ After the last feature it installs the agent files, as `bluffproof agents` would
 
 | Flag | Default | Effect |
 |---|---|---|
-| `<feature>` | every `specs/*.feature.md` and `specs/*.feature` | Generate Lean, check and parity test files only for these features, while checking `specs/` siblings for slug and module collisions. Repeatable. |
-| `--check` | off | Write nothing. Exit 1 when one of the files listed under [Checks](#checks) is out of date. Agent files are not checked: run `bluffproof agents --check` for those. |
+| `<feature>` | every `specs/*.feature.md` and `specs/*.feature`, and the listed OpenSpec capabilities | Generate Lean, check and parity test files only for these features, while checking `specs/` siblings for slug and module collisions. Repeatable. |
+| `--check` | off | Write nothing. Exit 10 when one of the files listed under [Checks](#checks) is out of date. Agent files are not checked: run `bluffproof agents --check` for those. |
 | `--lang <lang>` | one test per root manifest, `rust` without one | Add a parity test in this language |
 | `--force-tests` | off | Replace whole parity tests from the template, including the `evaluate` you connected |
 | `--no-agents` | off | Skip the agent files |
+| `--format <format>` | `human` | `human` or `json`. See [JSON reports](json-report.md). |
+
+### Placeholders and edited code
+
+The stub `evaluate` looks up the scenarios of the feature. While nobody has edited it,
+`compile` rewrites it with the feature. One changed byte, a comment included, makes it yours,
+and `compile` never changes it again. To get a fresh stub, delete the definition and run
+`compile`.
+
+When the feature changes under a model you wrote, `compile` prints a `note:` on stderr with
+the new and removed fields and the new or changed scenarios, and exits 0. It cannot tell
+whether the model still computes the right result. `verify` does.
+
+When code outside the generated blocks provably no longer fits the feature, `compile` writes
+the generated files, names each place on stderr and exits 10:
+
+- `evaluate` is still a scenario lookup but contradicts a scenario of the feature
+- the model reads `input.<field>`, and the feature has no such input field
+- a `rule_<n>_<title>` theorem you proved sits under a `-- Rule <n>: <title>` comment for a
+  rule the feature no longer has. If it proves a renamed or renumbered rule, change the
+  comment to the rule's current number and title and delete the new stub. Otherwise delete
+  the theorem.
+
+`compile --check` fails with the same messages.
+
+A successful run prints the files it created, updated or removed, the number of agent files it
+wrote, the type of every field in one line per feature and the next step on stdout. Check the
+types once after you change a feature: they show at a glance when a value was read as something
+else. `compile --check` prints nothing when it passes.
 
 ### Parity test blocks
 
@@ -380,7 +544,7 @@ Rust and TypeScript mark them with `//` comments and Python with `#`:
 
 ```text
 // BEGIN GENERATED PARITY HARNESS
-  imports, SLUG, SCHEMA, SCENARIOS, INVALID_INPUTS and the oracle client
+  imports, SLUG, SCHEMA, GUIDE, SCENARIOS, INVALID_INPUTS, the sampler and the oracle client
 // END GENERATED PARITY HARNESS
 
 fn evaluate(input: &Json) -> Json             yours, kept by compile
@@ -402,8 +566,15 @@ template. A hand-written harness under another name is never read or changed.
 
 `compile` writes one test per manifest at the project root, Rust for `Cargo.toml`,
 TypeScript for `package.json` and Python for `pyproject.toml`, and one for `--lang`. A
-`[suites]` table in `.bluffproof.toml` turns off the per-manifest tests and leaves one, for
-`--lang` or else the first of those manifests.
+`[suites]` table in `.bluffproof.toml` turns off the per-manifest tests. `compile` then writes the
+test for `--lang`, or else for the languages that already have a parity test, or else for the first
+of those manifests.
+
+| Language | Parity test | Inputs come from |
+|---|---|---|
+| Rust | `tests/01_clamp_oracle.rs` | `proptest` when it is a dependency, else a built-in sampler |
+| TypeScript | `tests/01_clamp.oracle.test.ts`, for vitest when it is declared and `node:test` otherwise | `fast-check` when it is a dependency, else a built-in sampler |
+| Python | `tests/test_01_clamp_oracle.py`, a `unittest` case that pytest also runs | Hypothesis when the project depends on it, else a built-in sampler |
 
 ### Checks
 
@@ -421,7 +592,10 @@ TypeScript for `package.json` and Python for `pyproject.toml`, and one for `--la
   feature, or the test for a root manifest is missing while `.bluffproof.toml` has no
   `[suites]` table
 - a `Rule:` has no distinct public theorem, as described in
-  [Writing a spec](../guides/writing-a-spec.md#how-verify-checks-the-theorems)
+  [Rules for theorems](stages.md#rules-for-theorems)
+
+`--check` alone also fails for the stale code listed under
+[Placeholders and edited code](#placeholders-and-edited-code).
 
 Two features that resolve to the same Lean module or oracle route, such as
 `specs/01-clamp.feature.md` and `specs/01-clamp.feature`, stop `compile`, `compile --check`
@@ -440,28 +614,294 @@ and a rule without a theorem makes it print
 `missing a distinct public theorem for Rule 2: <title> (expected rule_2_<title> or an immediately preceding rule annotation)`.
 `verify` reports the same messages in Spec Discovery.
 
+## diff
+
+<!-- output: bluffproof diff --help -->
+```text
+List how specs, theorems and settings changed since the merge base of a branch.
+
+USAGE
+  bluffproof diff --base <ref> [options]
+
+Changed text is flagged for a human to review. Its meaning is not judged. Changes that only
+<ref> has are listed apart, because this version lacks them.
+
+OPTIONS
+  --base <ref>         Branch, tag or commit the change will merge into
+  --head <ref>         Compare this commit instead of the working tree
+  --config <path>      Also compare this config file, next to .bluffproof.toml
+  --format <format>    Render human, json, or github (default: human)
+  --fail-on-weakening  Exit 14 when something was removed, changed or loosened
+  -h, --help           Print help
+
+EXIT CODES
+  0   The comparison was made
+  2   Invalid arguments, or the comparison could not be made
+  14  A possible weakening was found, with --fail-on-weakening
+```
+
+`verify` checks a project against its current specs, so it passes after a rule is deleted
+and the model compiled again. `diff` shows that deletion. It compares the working tree,
+including files that Git ignores, with the merge base of `HEAD` and `--base`. Only build output
+is left out.
+
+What only the base branch has since the merge base is not a change of yours, so it never counts
+as a weakening. It is listed on its own as something this version lacks. A merge brings it in.
+An older checkout that is used as it is drops it, and `--fail-on-weakening` does not exit 14 for
+that: read `behind`, or use [`check-approved`](#check-approved) to require the exact files.
+
+The hash of every commit, tree and file that the comparison depends on is computed again. A graft,
+a replacement object or a changed object database cannot move the merge base.
+
+`diff` compares text and flags changes for a human to review. It does not judge what a
+change means. A renamed rule, scenario, theorem or file is listed as removed and added.
+
+| Kind | What is compared |
+|---|---|
+| `rule`, `scenario`, `enum`, `type` | In each feature under `specs/`: rule titles with their description, the input and output values of every scenario row, `@enum` variants, and the `@int` and `@optional` tags of each field, matched by name |
+| `feature` | The whole feature file when it is added or removed, or when one version does not parse. Also other text in it, such as the feature description |
+| `theorem` | The text of every public theorem statement in `formal/` and in each Lake package it requires by `path`, without comments and proof |
+| `lean` | Whole Lean files: definitions, proofs and private theorems. A change of comments or spacing alone is listed as such |
+| `spec` | Hand-written Markdown specs under `specs/`, by file |
+| `corpus` | Lines of `specs/corpus/*.jsonl` |
+| `suite`, `setting` | The `[suites.<name>]` tables and every other key of `.bluffproof.toml` and of the `--config` file |
+| `toolchain`, `lakefile`, `manifest` | `formal/lean-toolchain`, and `lakefile.toml`, `lakefile.lean` and `lake-manifest.json` in `formal/` and in each required package. `toolchain` is also a Lean toolchain in `.elan/`, in the project or in a directory of the repository above it, because `verify` takes `lean` from there |
+| `requirement`, `scenario`, `enum`, `type` | In each capability that [`[openspec]`](config.md#keys) lists, with its listed changes applied: requirement names with their text, scenario values, `@enum` variants, and `@int` and `@optional` tags |
+| `openspec` | Every other file in the OpenSpec directory, by file. Also a listed spec whose text changed outside the requirements and scenario values |
+| `file` | Any other file under `specs/`, `formal/` or a required Lake package |
+
+Each change has one class:
+
+| Class | Changes |
+|---|---|
+| `weakening` | Anything above that was removed or reads differently, except as listed under `other`. Also a loosened setting, a setting `diff` does not know, a first `[suites]` table (it turns suite detection off), a second lakefile, a capability taken off `[openspec] capabilities`, and a version whose OpenSpec specs cannot be read |
+| `other` | Changes `diff` cannot place: edited Lean definitions and proofs, feature text outside rules and scenarios, `specs/README.md`, files of OpenSpec changes, the `[openspec]` keys `changes` and `root`, kind `file`, files that differ only in comments, spacing or the order of entries, and a toolchain in `.elan/` that is not in a commit or was removed |
+| `addition` | New items, and settings made stricter |
+
+Read the `other` changes too. A theorem keeps its text when a definition it uses changes,
+yet it can then state something weaker. `diff` does not look at test files, so it does not
+notice a parity test that was edited.
+
+The `json` format has `schemaVersion` `1`, `status` (`unchanged`, `changed`, `behind` or
+`unavailable`), `base`, `head`, `mergeBases`, `summary` with a count per class and for `behind`,
+`changes`, `behind` and `notes`. `behind` has the same form as `changes` and lists what the base
+has and this version lacks. The status is `behind` when that is all there is. A change has `class`, `action` (`removed`, `changed` or `added`), `kind` and
+`path`, and `name`, `before`, `after`, `detail` and `error` where they apply. Paths start
+at the top of the Git repository. The `github` format is Markdown of at most about 20 KB
+that shows text from the repository as code.
+
+Every file whose bytes differ has at least one entry, except when only its line endings changed.
+
+Limits keep a small file or commit from taking all memory. A commit may hold 1,000,000 files
+and directories with paths of 128 MiB together, and the compared files 256 MiB. Past that, `diff`
+exits 2, and so do `plan` and `check-approved`. In a Lean file, the names of nested namespaces may
+have 2,000 bytes together. `diff` compares a file past that as a whole, and `verify` refuses it.
+
+When the comparison cannot be made, `diff` exits 2 and says why, never "no changes". For a
+missing commit, a shallow clone or a missing merge base it prints the `git fetch` command
+to run.
+
+## check-approved
+
+<!-- output: bluffproof check-approved --help -->
+```text
+Check that specs, proofs, oracle tests and build settings are those of an approved commit.
+
+USAGE
+  bluffproof check-approved --commit <hash> [options]
+
+The commit decides which files are protected. They are compared byte for byte. Changed,
+deleted and new files, symlinks and changed modes all fail. The report tells specs, proofs,
+settings and tests (rules) from build and test configuration (buildConfig). Who approved the
+commit is for the caller to check.
+
+OPTIONS
+  --commit <hash>    The approved commit, as a full hash
+  --all              Check every package of the repository, not only the current one
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help
+
+EXIT CODES
+  0   The protected files are identical
+  2   Invalid arguments, or the comparison could not be made
+  15  A protected file differs
+```
+
+Run it before `verify` when a coding agent can write to the project. It answers whether the
+agent changed the rules it is checked against. The approved commit decides what is protected:
+
+| Protected | Files |
+|---|---|
+| Settings | `.bluffproof.toml` |
+| Proofs | Everything in `formal/`, and in each Lake package it requires by `path` |
+| Specs | Everything in `specs/`, with `specs/corpus/` |
+| OpenSpec | With an `[openspec]` table: everything in `<root>/specs/`, and `proposal.md` and `specs/` of each listed change |
+| Oracle tests | Files named `*_oracle.rs`, `*.oracle.test.ts` or `test_*_oracle.py` anywhere in the package |
+| Tests a suite names | Files in the `command` and `env` of a `[suites]` table, the test targets a Cargo command selects, and directories named there that are called `test`, `tests` or `__tests__` or lie in one |
+| Your own list | Files that [`[protect] paths`](config.md#keys) matches |
+| Build and test configuration | `Cargo.toml`, `Cargo.lock`, `build.rs`, `.cargo/config.toml`, `rust-toolchain.toml`, `package.json`, `tsconfig*.json`, `vitest.*`, `vite.config.*`, `jest.config.*`, `pyproject.toml`, `setup.cfg`, `setup.py`, `pytest.ini`, `tox.ini`, `conftest.py`, `requirements*.txt`, lockfiles, `Makefile`, `justfile` and similar files of these tools: anywhere in the package, and in every directory above it, above a suite's `cwd` and above a protected test |
+
+A changed, deleted or new file fails, also one that Git ignores. So do a changed executable
+bit, a symlink in place of a file or of a directory above it, a submodule, and a new package.
+Files are compared as bytes, without the index, filters, attributes, line-ending settings,
+replacement objects or `GIT_*` variables. The hash of the commit and of every tree and file read
+from it is computed again. Names that differ from a protected one only in letter case count as
+new files.
+
+Each change has a `class`. `rules` is everything a person approves as the specification: specs,
+proofs, settings and parity tests. `buildConfig` is the last row of the table. It is protected
+because `autotests = false` in `Cargo.toml` or an `exclude` for Vitest keeps an unchanged parity
+test from running. An honest change such as a new dependency has this class too, and it needs an
+approval like any other: the command exits 15 for both. `changedClasses` lists the classes found, so
+a caller can send a change that is only `["buildConfig"]` to a shorter review. New
+configuration in `node_modules`, `target`, `.venv`, `venv`, `.tox`, `.nox` and `__pycache__` is
+not compared when the commit holds no such directory.
+
+The commit must be named by its full hash, because a branch, tag or short hash can be moved.
+
+`json` output has `schemaVersion` `1`, `command`, `decision` (`identical`, `different` or
+`error`), `passed`, `changedClasses`, `commit`, `repository`, `packages` and `notes`. A package has
+`path`, `decision`, `protectedFiles`, `changedClasses`, `changes`, `exclusions` and `notes`. A change
+has `class`, `path`, `action`
+(`added`, `deleted`, `changed`, `mode`, `symlink`, `notRegular` or `submodule`) and sometimes
+`detail`. An error has `error` and no packages. `failedStage`, `diagnostics`, `nextAction` and
+`logPath` are those of [every report](json-report.md#fields-of-every-report).
+
+Nothing is left out silently. `exclusions` lists:
+
+| `kind` | What it is |
+|---|---|
+| `buildOutput` | An existing `.lake` or Lake `buildDir`. Its files are not to be trusted: verify with `--fresh` |
+| `toolchain` | A Lean toolchain in `.elan/` at or above the package. A changed one can report any proof as checked. `--fresh` does not use it |
+| `package` | A package inside this one. `--all` checks it too |
+| `link` | A symlink to a directory outside the protected places, which was not searched for oracle tests |
+| `submodule` | A submodule in the package. Build and test configuration in it is not compared |
+| `git` | The `.git` directory at the top |
+
+The command does not check who made, signed or approved the commit, and the implementation may
+differ. So may a file that a build or test configuration imports or a script that it runs: add
+such files to `[protect] paths`. It is as reliable as the `bluffproof` and `git` programs that run it, so take both from
+a place the agent cannot write to. In a repository with SHA-1 object names it is also as strong
+as SHA-1. Stop the agent first: a file that changes during the check is an error, and one that
+changes after it is not seen.
+
+## plan
+
+<!-- output: bluffproof plan --help -->
+```text
+Say which packages a change needs a proof or a comparison for, without starting Lean.
+
+USAGE
+  bluffproof plan --base <ref> [options]
+
+The working tree is compared with the commit <ref> itself, for every package of the
+repository. The decision is needs_proof, needs_comparison, not_needed or error.
+
+OPTIONS
+  --base <ref>         Branch, tag or commit that was verified
+  --proof-cache <dir>  Look for saved proofs in this trusted directory
+  --format <format>    Render human or json (default: human)
+  -h, --help           Print help
+
+EXIT CODES
+  0  A decision was made
+  2  Invalid arguments, or no decision could be made
+```
+
+`plan` reads files only. It starts no Lean, Lake or test suite and needs no network. The bytes on
+disk, with untracked files, are compared with the commit `--base` names. Give it a commit that
+passed `verify`: `not_needed` means that the files are still those, and says nothing about the
+base itself. No history is needed, only that commit. If `--base` is a branch that moved on, its
+later changes count as differences and a note says so. Name the verified commit by its full
+hash to see only what changed since. Whoever can write to the repository can also move a branch or
+a tag.
+
+| `decision` | `proofNeeded` | `comparisonNeeded` | Cause |
+|---|---|---|---|
+| `needs_proof` | `true` | `true` | A spec, a Lean or Lake file, the toolchain or the `[openspec]` settings changed, the proofs have no key, or something the package depends on cannot be compared |
+| `needs_comparison` | `false` | `true` | Only the implementation, tests, saved inputs or other settings changed |
+| `not_needed` | `false` | `false` | Nothing the package depends on changed |
+| `error` | `true` | `true` | No decision could be made. The exit code is 2 |
+
+Without [`inputs`](config.md#files-outside-the-package) in `.bluffproof.toml`, a change anywhere
+outside the package needs a comparison. With `inputs`, only these outside changes do:
+
+- a file that `inputs` matches, at the base or now, so a change cannot shorten its own list.
+  One in a `formal/` or `specs/` directory, or a `.lean` file, needs a proof as well
+- build and test configuration in a directory above the package, such as `Cargo.toml`,
+  `Cargo.lock`, `.cargo/config.toml`, `package.json`, lockfiles or `conftest.py`
+- code that the package's Cargo manifests or Rust files refer to by a written path: path
+  dependencies, `#[path]` and `include!`. `warnings` names it when `inputs` does not cover it
+- a `.gitignore`
+
+`README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `LICENSE`,
+`AGENTS.md`, `CLAUDE.md` and `GEMINI.md` need nothing outside the proof directories, unless Rust
+code includes them. Any other Markdown counts, because programs embed it.
+
+Files that a `.gitignore` leaves out are not compared, except in the proof directories. A symlink
+among the proof inputs always needs a proof. Elsewhere in the package, a symlink counts as a
+reference to its target. When it, or a Cargo path dependency, leads out of the repository or to
+ignored files, a change there would go unseen, so the package needs a proof.
+
+`json` output has `schemaVersion` `1`, `command`, `decision`, `reason`, `proofNeeded`,
+`comparisonNeeded`, `base`, `baseCommit`, `affectedPackages`, `packages`,
+`irrelevantChanges`, `irrelevantChangeCount` and `notes`. Each package has `path`, `decision`,
+`reason`, both flags, `specs`, `proofKey`, `proofCached`, `changeCount`, `changes` and `warnings`. `specs` names
+the Lean modules the change concerns. It is there to read, not to narrow a run: `verify` the
+whole package. The lists of changes stop at 50 entries. An error has `error`. `failedStage`,
+`diagnostics`, `nextAction` and `logPath` are those of
+[every report](json-report.md#fields-of-every-report). There is no `passed`, because a decision is
+not a verdict.
+
+`proofKey` is a hash of everything the proofs depend on: specs, Lean files, lakefiles, the
+manifest, the pinned toolchain, the `[openspec]` settings and the version of Bluffproof. It is
+`null` when a symlink or a Lean file with `include_str` is among them, and the package then
+`needs_proof`. The files `specs/corpus/<slug>.jsonl` do not count, because no proof reads them.
+`proofCached` says whether
+the [proof cache](#proof-cache) that `verify` would read here holds that key. It does not change
+`proofNeeded`, and it is no promise: `plan` does not start Lean, so only `verify` notices that
+another Lean version made the entry.
+
 ## agents
 
 <!-- output: bluffproof agents --help -->
 ```text
+Install or check the rules, skills, and hooks for Claude Code, Codex, and Antigravity.
+
 USAGE
-  bluffproof agents [--check]
+  bluffproof agents [options]
+
+OPTIONS
+  --check            Write nothing and exit 10 when a file is missing or out of date
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help
 ```
 
 `agents` writes the rules, skills, hook settings and hook wrapper for Claude Code, Codex
 and Antigravity into the project root. Existing files are merged. Only the block between
 `<!-- BEGIN BLUFFPROOF -->` and `<!-- END BLUFFPROOF -->` of a Markdown file belongs to
 Bluffproof, and JSON settings keep every hook they already had. With `--check`, it writes
-nothing and exits 1 listing each file that is missing or out of date, or a wrapper that is
-not executable, followed by ``Run `bluffproof agents`.``.
-[Coding agents](../guides/agents.md#managed-files) lists the ten files.
+nothing and exits 10 listing each file that is missing or out of date, or a wrapper that is
+not executable, followed by ``Run `bluffproof agents`.``. Without `--check`, it prints how many
+files it wrote.
+[Managed files](hooks.md#managed-files) lists the ten files.
 
 ## hook
 
 <!-- output: bluffproof hook --help -->
 ```text
+Answer one agent lifecycle event. The installed hooks run this command.
+
 USAGE
-  bluffproof hook --agent <claude|codex|antigravity> [--event <SessionStart|PreToolUse|PostToolUse|Stop>]
+  bluffproof hook --agent <agent> [--event <event>]
+
+OPTIONS
+  --agent <agent>  Reply in the format of claude, codex, or antigravity
+  --event <event>  Handle SessionStart, PreToolUse, PostToolUse, or Stop
+                   (default: the event named in the payload)
+  -h, --help       Print help
+
+The JSON payload is read from stdin and the reply is written to stdout.
 ```
 
 The installed hook wrapper calls `hook`. It reads the agent's JSON payload from stdin and
@@ -470,14 +910,14 @@ writes the agent's decision to stdout. `--event` falls back to the payload's
 
 | Event | Effect |
 |---|---|
-| `SessionStart` | Records the session's baseline fingerprint in `formal/.lake/bluffproof-sessions.json`, keyed by the payload's session, conversation or thread id |
-| `PreToolUse` | Asks before an edit of an existing `specs/*.feature.md` or `specs/*.feature`, or refuses it for Codex. Denies edits to generated Lean blocks, `OracleWire.lean`, the hook wrapper, the hook settings files, the verification stamp and session files and the repository's own `bluffproof` builds, and git commands that skip or redirect hooks. While `specs/` holds a feature, it also denies edits to `formal/Main.lean`, `formal/Specs.lean` and `formal/lakefile.toml` with `Keep generated formal entrypoints intact; run 'bluffproof compile' instead.` Checks file tool edits, shell commands and Codex `apply_patch` calls, including the native payload with `tool_name: "apply_patch"` and the patch in `tool_input.command`. Asks, or refuses for Codex, when a shell command does something the hook does not model and could reach a protected file. |
-| `PostToolUse` | Reminds Claude Code and Codex to run `compile` after a feature edit, or `verify` after a Lean edit, and repeats the entrypoint message after an edit to a formal entrypoint |
-| `Stop` | Sends the agent back once with the `verify` command, unless a complete, passing `verify` has stamped the current files, or the verified paths have no uncommitted change and still match the session's baseline. With the hooks installed, a session without a baseline needs the stamp. |
+| `SessionStart` | Records the session's baseline fingerprint in `formal/.lake/bluffproof-sessions.json`, keyed by the payload's session, conversation or thread id, and the state of the protected files in `formal/.lake/bluffproof-guard/` |
+| `PreToolUse` | Asks before an edit of an existing `specs/*.feature.md` or `specs/*.feature`, or of a verified [OpenSpec](../guides/openspec.md) spec, or refuses it for Codex. Denies edits to generated Lean blocks, `OracleWire.lean`, the hook wrapper, the hook settings files, the verification stamp and session files and the repository's own `bluffproof` builds, and git commands that skip or redirect hooks. While `specs/` holds a feature, it also denies edits to `formal/Main.lean`, `formal/Specs.lean` and `formal/lakefile.toml` with `Keep generated formal entrypoints intact; run 'bluffproof compile' instead.` Checks file tool edits, shell commands and Codex `apply_patch` calls, including the native payload with `tool_name: "apply_patch"` and the patch in `tool_input.command`. Asks, or refuses for Codex, when a shell command does something the hook does not model and could reach a protected file. |
+| `PostToolUse` | Reminds Claude Code and Codex to run `compile` after a feature edit, or `verify` after a Lean edit, and repeats the entrypoint message after an edit to a formal entrypoint. Reports features, `.bluffproof.toml` and hook registrations that changed without an approval prompt, whatever changed them. |
+| `Stop` | Sends the agent back once with the `verify` command, unless a complete, passing `verify` has stamped the current files, or the verified paths have no uncommitted change and still match the session's baseline. With the hooks installed, a session without a baseline needs the stamp. Also sends the agent back once for each protected file that changed without an approval prompt. |
 
 `hook` exits 0 with a JSON reply, except that a Codex denial or blocked stop exits 2 with
 the reason on stderr. Invalid arguments or an unreadable payload exit 2.
-[Coding agents](../guides/agents.md#lifecycle-events) has the matchers, the reply formats
+[Agent hooks](hooks.md#lifecycle-events) has the matchers, the reply formats
 and the stamp.
 
 ## toolchain
@@ -487,24 +927,33 @@ bluffproof toolchain [--local]
 ```
 
 Installs the toolchain named in `formal/lean-toolchain`, or `leanprover/lean4:stable`
-when the file is missing. With `--local` the elan home is `.elan/` in the project root.
+when the file is missing. A name that is not an official Lean release is an error. With
+`--local` the elan home is `.elan/` in the project root.
 Without it, `$ELAN_HOME`, else `~/.elan`.
 
 Set `BLUFFPROOF_ELAN_HOME` to share a cache used by `toolchain --local`, `verify` and
 `doctor`. See [Lean 4 installation](../install.md#lean-4).
 
-When elan is already there and `lean --version` and `lake --version` both succeed,
-`toolchain` prints `<toolchain> is already installed.` and exits 0. Otherwise it runs
+When elan is already there and `lean --version` and `lake --version` both succeed for the
+pinned toolchain, through `elan run`, `toolchain` prints `<toolchain> is already installed.`
+and exits 0. A global install uses `$ELAN_HOME` or `~/.elan` for those checks. Otherwise it runs
 `elan toolchain install` for the pinned version, including when elan only has that name
 recorded and has not downloaded it. The command does not return until both binaries run.
-If elan is missing, it downloads `elan-init.sh` with `curl` and installs elan with the
-pinned version as its default, without editing shell profiles, then installs and checks
-the toolchain the same way. Running it twice is safe.
+If elan is missing, it downloads a pinned elan release with `curl`, checks its SHA-256 and
+installs it with the pinned version as its default, without editing shell profiles, then
+installs and checks the toolchain the same way. A checksum mismatch installs nothing and
+exits 2. Running it twice is safe.
+
+An elan home inside the project is refused with exit 2 when Git tracks a file in it, when it is or
+lies behind a symbolic link, and, outside a Git repository, when it already holds files. Files that
+came with the project can then never take the place of the checked download. Remove the directory,
+or set `BLUFFPROOF_ELAN_HOME` to one outside the project. Without `--local`, an `elan` on `PATH`
+that lies in the project or in a virtual environment is passed over.
 
 ## doctor
 
 ```text
-bluffproof doctor [--config <path>] [--suite <name>] [--require-suites]
+bluffproof doctor [--config <path>] [--suite <name>] [--require-suites] [--format <format>]
 ```
 
 Output for a project at `/home/dev/app` with two configured suites and no `pytest` on
@@ -524,29 +973,43 @@ Not ready: program pytest is missing; install pytest in PATH or .venv/bin
 ```
 
 `Not ready:` is the one problem that has to be fixed first. It is printed on stderr.
-`Ready.` is printed on stdout when there is nothing to fix. This run exits with 1.
+`Ready.` is printed on stdout when there is nothing to fix. This run exits with 2.
+`--format json` lists every problem. See [JSON reports](json-report.md).
 
 | Line | Checks |
 |---|---|
-| `lean`, `lake` | The binaries are on the `PATH` that `verify` builds |
-| `Toolchain` | elan lists the pinned version as installed |
+| `lean`, `lake` | The binaries are on the `PATH` that `verify` builds. `in the project, not run` when they lie inside the repository |
+| `Toolchain` | elan lists the pinned version as installed, and its `lean --version` and `lake --version` succeed. For an elan home inside the repository, only that the files of the pinned version exist: `installed in the project, not run` |
 | `Config` | `.bluffproof.toml`, or the `--config` file, parses |
 | `Oracle` | `built` with its path, `ready to build` with the target and its entry file when the Lake configuration declares the oracle executable and its root module exists, the override note when `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` is set, or the problem |
 | `Suite <name>` | The working directory exists and the program is found |
 | `Parity suites` | Printed when no suite is selected, as `none selected` or `required but none selected` |
 | `Ready.` / `Not ready:` | `Ready.` when every check passed. Otherwise the first failure, on stderr |
 
-`doctor` resolves the oracle the way `verify` does, from `formal/lakefile.lean` through
-`lake translate-config` when that file exists, else from `formal/lakefile.toml`. See
-[Oracle Parity](../explanation/how-it-works.md#oracle-parity).
+`doctor` resolves the oracle from `formal/lakefile.toml` the way `verify` does, and reports
+what breaks the [Lake configuration](stages.md#lake-configuration) or
+toolchain rules. See [Oracle Parity](stages.md#oracle-parity).
 
-`doctor` exits 0 when everything is ready, 1 when the oracle, a suite or a required suite
-is not, and 2 when Lean, Lake or the pinned toolchain is missing or the config is invalid.
+`doctor` runs no program that lies in the repository, so it is safe in a clone you have not
+reviewed. A toolchain that Git tracks is a problem it reports. See
+[Commands on code you have not reviewed](../../SECURITY.md#commands-on-code-you-have-not-reviewed).
+
+`doctor` exits 0 when everything is ready and 2 when something is not. A missing `--config`
+file is `Not ready:` as well.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | A verification stage or suite failed, `--require-suites` found no suite, or a report file could not be written |
-| `2` | Invalid arguments, an invalid or unreadable config file, a report path that is a verification input, or `lake` not found |
+| `1` | Unexpected error: a file could not be read or written, or the project changed while `verify` ran |
+| `2` | Invalid arguments, config or feature, a `diff`, `check-approved` or `plan` that could not be made, a report path that is a verification input, `doctor` found a problem, or `lake` not found |
+| `10` | Generated files or agent files are out of date, or code you wrote no longer fits the feature |
+| `11` | A Lean file does not build or uses a forbidden construct, or a rule is not proved |
+| `12` | The Lean model or the compiled oracle disagrees with a scenario |
+| `13` | Oracle Parity failed: an implementation differs from the model, a suite failed or compared too little, or `--require-suites` found no suite |
+| `14` | `diff --fail-on-weakening` found a possible weakening |
+| `15` | `check-approved` found a protected file that differs |
+
+`hook` keeps the codes its agents expect: see [hook](#hook). The [codes](json-report.md#codes)
+in a JSON report say more about each failure.

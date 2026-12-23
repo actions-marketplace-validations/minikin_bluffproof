@@ -34,7 +34,9 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 cargo build --locked -p bluffproof
-BLUFFPROOF_BIN="$REPO_ROOT/target/debug/bluffproof"
+target_dir="${CARGO_TARGET_DIR:-target}"
+[[ "$target_dir" == /* ]] || target_dir="$REPO_ROOT/$target_dir"
+BLUFFPROOF_BIN="$target_dir/debug/bluffproof"
 
 echo "==> Verifying examples/rust-semver"
 (
@@ -78,6 +80,15 @@ echo "==> Verifying examples/bdd-rate-limit"
   cd "$REPO_ROOT/examples/bdd-rate-limit"
   "$BLUFFPROOF_BIN" compile --check
   "$BLUFFPROOF_BIN" agents --check
+  cargo fmt --check
+  cargo clippy --all-targets --all-features -- -D warnings
+  "$BLUFFPROOF_BIN" verify --require-suites
+)
+
+echo "==> Verifying examples/openspec-shipping"
+(
+  cd "$REPO_ROOT/examples/openspec-shipping"
+  "$BLUFFPROOF_BIN" compile --check
   cargo fmt --check
   cargo clippy --all-targets --all-features -- -D warnings
   "$BLUFFPROOF_BIN" verify --require-suites

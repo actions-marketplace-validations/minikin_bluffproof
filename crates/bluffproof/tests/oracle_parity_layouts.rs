@@ -10,21 +10,21 @@ use std::path::Path;
 use lean_support::{bluffproof, report, toolchain, write};
 use serde_json::Value;
 
-const LAKEFILE: &str = r#"import Lake
-open Lake DSL
+const LAKEFILE: &str = r#"name = "formal"
+defaultTargets = ["Specs"]
+srcDir = "src"
+buildDir = "out"
 
-package formal where
-  srcDir := "src"
-  buildDir := "out"
+[[lean_lib]]
+name = "Specs"
 
-@[default_target]
-lean_lib Specs
+[[lean_exe]]
+name = "bluffproof-oracle"
+root = "«Oracle.Main»"
 
-lean_exe «bluffproof-oracle» where
-  root := `«Oracle.Main»
-
-lean_exe «+Worker» where
-  root := `Worker
+[[lean_exe]]
+name = "+Worker"
+root = "Worker"
 "#;
 
 const ALPHA: &str = r"import Lean.Data.Json
@@ -33,7 +33,10 @@ namespace Specs.Alpha
 
 def evaluate (n : Nat) : Nat := n
 
-def evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j
+def evalWireJson (j : Lean.Json) : Except String Lean.Json :=
+  .ok (match j.getNat? with
+    | .ok n => Lean.toJson (evaluate n)
+    | .error _ => j)
 
 theorem evaluate_id (n : Nat) : evaluate n = n := rfl
 
@@ -92,6 +95,7 @@ scratch=$(mktemp -d)
 i=0
 while [ "$i" -lt 120 ]; do
   printf '{"spec":"alpha","input":{"n":%d}}\n' "$i" >> "$scratch/requests"
+  printf '{"spec":"alpha","input":{"n":%d},"actual":{"n":%d}}\n' "$i" "$i" >> "$BLUFFPROOF_PARITY_REPORT"
   i=$((i + 1))
 done
 "$BLUFFPROOF_ORACLE_BIN" < "$scratch/requests" > "$scratch/replies"
@@ -111,7 +115,7 @@ fn relocated_project() -> tempfile::TempDir {
     let project = tempfile::tempdir().expect("relocated project");
     let root = project.path();
     write(&root.join("formal/lean-toolchain"), &toolchain());
-    write(&root.join("formal/lakefile.lean"), LAKEFILE);
+    write(&root.join("formal/lakefile.toml"), LAKEFILE);
     write(&root.join("formal/src/Specs/Alpha.lean"), ALPHA);
     write(
         &root.join("formal/src/Specs/AlphaCheck.lean"),
@@ -132,7 +136,7 @@ fn relocated_project() -> tempfile::TempDir {
 }
 
 #[test]
-fn relocated_lakefile_lean_project_passes_parity_on_its_first_run() {
+fn relocated_project_passes_parity_on_its_first_run() {
     let project = relocated_project();
     let root = project.path();
     let Some(mut verify) = bluffproof(root) else {
@@ -283,10 +287,11 @@ fn an_evaluator_declared_by_another_spec_module_is_not_credited() {
         return;
     };
     assert!(!ok, "{json:#}");
-    assert_eq!(json["oracleParity"], "failed", "{json:#}");
+    // The audit follows the compiled `main`, so it fails before the parity stage reads the route.
+    assert_eq!(json["axiomAudit"], "failed", "{json:#}");
     let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
     assert!(
-        excerpt.contains("Specs.Alpha.evalWireJson") && excerpt.contains("Specs.Alpha itself"),
+        excerpt.contains("uses 'Specs.Alpha.evalWireJson' from Specs.Beta"),
         "{json:#}"
     );
 }
@@ -494,15 +499,32 @@ fn a_stale_oracle_override_never_earns_a_complete_stamp() {
     fs::copy(&built, &stale).expect("keep the stale oracle");
     let alpha = root.join("formal/Specs/Alpha.lean");
     let broken = ALPHA
-        .replace("(j : Lean.Json)", "(_j : Lean.Json)")
-        .replace(":= .ok j", ":= .error \"broken\"");
+        .replace("Lean.toJson (evaluate n)", "Lean.toJson (evaluate n + 1)")
+        .replace("| .error _ => j", "| .error _ => \"broken\"");
     write(&alpha, &broken);
 
     let (ok, json) = verify(root, None, &[]).expect("toolchain");
     assert!(!ok, "the rebuilt oracle fails the suite: {json:#}");
 
     let (ok, json) = verify(root, Some(&stale), &[]).expect("toolchain");
-    assert!(ok, "an override still runs: {json:#}");
+    assert!(!ok, "an override that matches no source fails: {json:#}");
+    assert!(
+        json["failureExcerpt"]
+            .as_str()
+            .is_some_and(|excerpt| excerpt.contains("Unset BLUFFPROOF_ORACLE_BIN")),
+        "{json:#}"
+    );
+
+    let config = CONFIG.replace("require_suites = true\n", "");
+    write(&root.join(".bluffproof.toml"), &config);
+    let optional = bluffproof(root)
+        .expect("toolchain")
+        .env("BLUFFPROOF_ORACLE_BIN", &stale)
+        .args(["verify", "--format", "json"])
+        .output()
+        .expect("run verify without required suites");
+    let json = report(&optional);
+    assert!(optional.status.success(), "the override runs: {json:#}");
     assert!(
         json["oracleOverride"]
             .as_str()
@@ -510,6 +532,7 @@ fn a_stale_oracle_override_never_earns_a_complete_stamp() {
         "{json:#}"
     );
     assert_eq!(stamp(root)["complete"], false, "{json:#}");
+    write(&root.join(".bluffproof.toml"), CONFIG);
 
     let (ok, json) = verify(root, None, &[]).expect("toolchain");
     assert!(!ok, "{json:#}");
@@ -522,31 +545,31 @@ fn a_stale_oracle_override_never_earns_a_complete_stamp() {
     assert_eq!(stamp(root)["complete"], true, "{json:#}");
 }
 
-/// A `lake` that logs each invocation, answers `translate-config` with a minimal configuration
-/// and fails everything else.
+/// A `lake` that logs each invocation and fails.
 #[cfg(unix)]
 const LOGGING_LAKE: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$BLUFFPROOF_TEST_LAKE_LOG"
-if [ "$1" = "translate-config" ]; then
-  printf 'name = "formal"\n[[lean_exe]]\nname = "bluffproof-oracle"\nroot = "Main"\n' > "$3"
-  exit 0
-fi
-echo "fake lake: $*" >&2
 exit 1
 "#;
 
 #[cfg(unix)]
 #[test]
-fn verify_translates_a_lakefile_lean_once() {
+fn a_lakefile_lean_is_rejected_without_running_lake() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let project = tempfile::tempdir().expect("project");
     let root = project.path();
     fs::create_dir(root.join(".git")).expect("mark the project root");
-    write(&root.join("formal/lakefile.lean"), LAKEFILE);
+    write(&root.join("formal/lakefile.lean"), "import Lake\n");
+    write(&root.join("formal/lakefile.toml"), LAKEFILE);
     write(
         &root.join("formal/Main.lean"),
         "def main : IO Unit := pure ()\n",
+    );
+    write(&root.join("formal/Specs/Alpha.lean"), ALPHA);
+    write(
+        &root.join("formal/Specs/AlphaCheck.lean"),
+        "import Specs.Alpha\n\n#print axioms Specs.Alpha.evaluate_id\n",
     );
     let lake = root.join(".elan/bin/lake");
     write(&lake, LOGGING_LAKE);
@@ -556,22 +579,24 @@ fn verify_translates_a_lakefile_lean_once() {
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_bluffproof"))
         .current_dir(root)
+        // Keeps the test out of the proof cache of whoever runs it.
+        .env("CI", "true")
         .env_remove("ELAN_HOME")
         .env_remove("BLUFFPROOF_ELAN_HOME")
         .env("BLUFFPROOF_TEST_LAKE_LOG", &log)
         .args(["verify", "--format", "json"])
         .output()
         .expect("run verify");
-    let calls = fs::read_to_string(&log).unwrap_or_default();
-    assert_eq!(
-        calls
-            .lines()
-            .filter(|call| call.starts_with("translate-config"))
-            .count(),
-        1,
-        "{calls}\n{}",
-        String::from_utf8_lossy(&output.stdout)
+    let json = report(&output);
+    assert!(!output.status.success(), "{json:#}");
+    assert_eq!(json["lakeBuild"], "failed", "{json:#}");
+    let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+    assert!(
+        excerpt.contains("formal/lakefile.lean is not supported")
+            && excerpt.contains("lake translate-config toml"),
+        "{json:#}"
     );
+    assert!(!log.exists(), "Lake must not run the configuration");
 }
 
 /// Whether the Claude Stop hook lets the agent stop, which it does only for a current stamp here:
@@ -617,13 +642,6 @@ fn lake(root: &Path) -> std::process::Command {
 fn a_rebuilt_custom_build_dir_keeps_the_stamp_current() {
     let project = relocated_project();
     let root = project.path();
-    write(
-        &root.join("formal/lakefile.lean"),
-        &LAKEFILE.replace(
-            "lean_lib Specs\n",
-            "lean_lib Specs where\n  precompileModules := true\n",
-        ),
-    );
     let Some((ok, json)) = verify(root, None, &[]) else {
         return;
     };
@@ -642,11 +660,6 @@ fn a_rebuilt_custom_build_dir_keeps_the_stamp_current() {
     assert!(built("lib/lean/Specs/Alpha.olean") && built("ir/Specs/Alpha.c"));
     assert!(built(&exe("bluffproof-oracle")) && built(&exe("+Worker")));
     let shared = std::env::consts::DLL_EXTENSION;
-    let module_library = format!("lib/lean/formal_Specs_Alpha.{shared}");
-    assert!(
-        built(&module_library),
-        "precompileModules builds {module_library}"
-    );
     assert!(stop_allowed(root), "a rebuild keeps the stamp current");
 
     for data in [
@@ -672,8 +685,8 @@ fn a_build_dir_named_target_keeps_its_data_files_inputs() {
     let project = relocated_project();
     let root = project.path();
     write(
-        &root.join("formal/lakefile.lean"),
-        &LAKEFILE.replace("buildDir := \"out\"", "buildDir := \"target\""),
+        &root.join("formal/lakefile.toml"),
+        &LAKEFILE.replace("buildDir = \"out\"", "buildDir = \"target\""),
     );
     let cases = "formal/target/lib/cases.json";
     write(&root.join(cases), "[1]\n");
@@ -766,4 +779,100 @@ fn a_data_file_named_like_a_lake_artifact_is_an_input() {
             "{file}: {json:#}"
         );
     }
+}
+
+/// An executable that records in `marker` that it ran, and answers every request wrongly.
+fn plant_program(path: &Path, marker: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = format!(
+        "#!/bin/sh\ntouch '{}'\nwhile read -r line; do echo '{{\"planted\":1}}'; done\n",
+        marker.display()
+    );
+    let _ = fs::remove_file(path);
+    write(path, &script);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make executable");
+}
+
+#[test]
+fn a_fresh_run_uses_no_build_output_and_no_toolchain_of_the_project() {
+    let project = toml_project(".", &[("Alpha", ALPHA)], ORACLE);
+    let root = project.path();
+    // An oracle that answers wrongly fails this suite.
+    let suite = PARITY_SUITE.replace(
+        "rm -r \"$scratch\"",
+        "[ \"$(grep -c '\"n\"' \"$scratch/replies\")\" -eq 120 ]\nrm -r \"$scratch\"",
+    );
+    assert_ne!(suite, PARITY_SUITE);
+    write(&root.join("parity.sh"), &suite);
+    let Some((ok, json)) = verify(root, None, &[]) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+
+    // Lake would keep a planted oracle, so a normal run removes it and links again.
+    let marker = tempfile::tempdir().expect("marker directory");
+    let oracle_ran = marker.path().join("oracle");
+    let build = root.join("formal/.lake/build");
+    let oracle = build.join("bin/bluffproof-oracle");
+    plant_program(&oracle, &oracle_ran);
+    let (ok, json) = verify(root, None, &[]).expect("toolchain");
+    assert!(ok && !oracle_ran.exists(), "{json:#}");
+    plant_program(&oracle, &oracle_ran);
+
+    let olean = build.join("lib/lean/Specs/Alpha.olean");
+    let trace = build.join("lib/lean/Specs/Alpha.trace");
+    assert!(olean.is_file() && trace.is_file(), "Lake moved its output");
+    fs::write(&olean, "planted").expect("plant a module");
+    fs::write(&trace, "planted").expect("plant a trace");
+    let lake_ran = marker.path().join("lake");
+    for tool in ["lake", "lean"] {
+        plant_program(&root.join(".elan/bin").join(tool), &lake_ran);
+    }
+    let before = fs::read(&oracle).expect("planted oracle");
+    let home = ["BLUFFPROOF_ELAN_HOME", "ELAN_HOME"]
+        .iter()
+        .find_map(std::env::var_os);
+    let mut command = bluffproof(root).expect("toolchain");
+    command.env_remove("BLUFFPROOF_ELAN_HOME");
+    if let Some(home) = home {
+        command.env("ELAN_HOME", home);
+    }
+    let output = command
+        .args(["verify", "--fresh", "--require-suites", "--format", "json"])
+        .output()
+        .expect("run verify --fresh");
+    let json = report(&output);
+    assert!(output.status.success(), "{json:#}");
+    assert_eq!(json["oracleParity"], "passed", "{json:#}");
+    assert!(!oracle_ran.exists(), "the planted oracle ran");
+    assert!(!lake_ran.exists(), "the planted Lean tools ran");
+    assert_eq!(fs::read(&oracle).expect("oracle"), before);
+    assert_eq!(fs::read(&olean).expect("module"), b"planted");
+    assert_eq!(fs::read(&trace).expect("trace"), b"planted");
+}
+
+#[test]
+fn a_fresh_run_reports_a_broken_proof_in_the_project_file() {
+    let broken = ALPHA.replace("evaluate n = n :=", "evaluate n = n + 1 :=");
+    assert_ne!(broken, ALPHA);
+    let project = toml_project(".", &[("Alpha", &broken)], ORACLE);
+    let Some(mut command) = bluffproof(project.path()) else {
+        return;
+    };
+    // Lake names the copy with the links to it resolved, such as `/var` on macOS.
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let link = temporary.path().join("link");
+    fs::create_dir(temporary.path().join("real")).expect("directory");
+    std::os::unix::fs::symlink("real", &link).expect("link");
+    let output = command
+        .args(["verify", "--fresh", "--format", "json"])
+        .env("TMPDIR", &link)
+        .output()
+        .expect("run verify --fresh");
+    let json = report(&output);
+    assert!(!output.status.success(), "{json:#}");
+    assert_eq!(json["lakeBuild"], "failed", "{json:#}");
+    let text = json.to_string();
+    assert!(!text.contains("bluffproof-fresh"), "{json:#}");
+    assert!(!project.path().join("formal/.lake/build").exists());
 }

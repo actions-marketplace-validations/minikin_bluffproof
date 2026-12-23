@@ -1,13 +1,24 @@
+mod build_output;
+mod cached;
+mod fresh;
+mod lake_outputs;
+mod lean_tools;
+mod model_values;
+mod outputs;
+mod parity;
+mod source_check;
 mod suite_process;
+mod toolchain;
+
+pub(crate) use toolchain::run_toolchain;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,45 +28,84 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 use serde_json::{Value, json};
 
-use crate::agents::LakeOutputs;
 use crate::config::Config;
+use crate::diagnostics::{self, Code, CommandReport, Failure, Stage, SuiteFacts};
 use crate::gherkin::FeatureSpec;
+use crate::gherkin::inputs::{self, ParityInputs};
 use crate::lean_audit::{
-    AxiomAudit, DiscoveredSpec, build_combined_axiom_check_script, discover_specs,
-    format_spec_module_name, module_axioms, scan_forbidden_tokens_with_main, verify_axiom_output,
+    AuditRecords, DiscoveredSpec, canonical_lean_ident_segment, discover_specs,
+    format_spec_module_name, module_axioms, parse_audit, scan_forbidden_tokens_with_main,
+    verify_audit, verify_meaning,
 };
+use crate::project_fs::ProjectRoot;
+use crate::report::TOOLCHAIN_IN_PROJECT;
 use crate::report::{
-    GateStatus, OutputFormat, SpecReportEntry, SuiteReportEntry, VerifyReport,
-    render_github_output, render_human, render_pr_comment, suite_failure_header,
+    GateStatus, OutputFormat, SpecReportEntry, SuiteReportEntry, VerifyReport, suite_failure_header,
 };
-use crate::{agents, gherkin};
+use crate::repository::Repository;
+use crate::{agents, gherkin, lake_policy, proof_cache};
+
+use cached::{ProofCache, SpecAxioms};
+use lake_outputs::{
+    LibraryModules, all_lake_targets, lake_outputs, lake_targets, require_snapshot,
+    snapshot_excluding_lake_outputs, source_dir,
+};
+#[cfg(test)]
+pub(crate) use lean_tools::audit_fixture;
+use lean_tools::{LeanTools, run_lake_build};
+pub(crate) use lean_tools::{STOPPED, UNREADABLE};
+use outputs::{finalize_verify, reject_report_outputs, validate_report_outputs};
+pub(crate) use parity::canonical_json;
+#[cfg(test)]
+use parity::{OracleObservations, check_route_groups};
+use parity::{
+    ParityOracle, ParityRequirements, SuiteObservations, TrustedOracle, comparison_minimum,
+    is_wire_error, mark_oracle_override, oracle_env_override, run_suite,
+};
 
 const CLASSIC_MIN_REPLIES: usize = 100;
-const SCENARIO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Distinct accepted inputs a suite must report for each hand-written spec it covers.
+const CLASSIC_MIN_DISTINCT: usize = 100;
+const SCENARIO_TIMEOUT: Duration = Duration::from_secs(30);
+const REASK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Added to the timeout of a batch for each request in it.
+const TIMEOUT_PER_REQUEST: Duration = Duration::from_millis(10);
 const DEFAULT_SUITE_TIMEOUT: Duration = Duration::from_secs(600);
 const SHARED_ELAN_HOME: &str = "BLUFFPROOF_ELAN_HOME";
 
 static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(1);
 
-struct TempDirGuard {
+pub(crate) struct TempDirGuard {
     path: PathBuf,
 }
 
 impl TempDirGuard {
-    fn new(prefix: &str) -> Result<Self, String> {
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+    /// Creates a private directory. A name that exists is never reused: a run that was killed
+    /// leaves its directory behind, and its process ID can come back.
+    pub(crate) fn new(prefix: &str) -> Result<Self, String> {
         #[cfg_attr(not(unix), expect(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);
-        builder
-            .create(&path)
-            .map_err(|err| format!("failed creating temp dir {}: {err}", path.display()))?;
-        Ok(Self { path })
+        let mut attempts = 0;
+        loop {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+            attempts += 1;
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists && attempts < 1000 => {}
+                Err(err) => {
+                    return Err(format!(
+                        "failed creating temp dir {}: {err}",
+                        path.display()
+                    ));
+                }
+            }
+        }
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -80,6 +130,12 @@ pub(crate) struct VerifyOptions {
     pub(crate) comment_marker: String,
     pub(crate) spec_filter: Option<String>,
     pub(crate) proof_only: bool,
+    pub(crate) github_annotations: bool,
+    /// Build from a copy of the sources instead of trusting `formal/.lake`.
+    pub(crate) fresh: bool,
+    pub(crate) cache: proof_cache::CacheOptions,
+    /// Where to save the proofs and their build output for `--proof-cache`.
+    pub(crate) save_proofs: Option<PathBuf>,
     pub(crate) suites: SuiteOptions,
 }
 
@@ -94,6 +150,9 @@ struct SuitePlan {
     config_path: Option<PathBuf>,
     require_suites: bool,
     filtered_by_name: bool,
+    /// The configured suites that `--suite` leaves out.
+    left_out: Vec<String>,
+    max_parallel: usize,
     suites: Vec<Suite>,
 }
 
@@ -141,6 +200,11 @@ impl Suite {
         let program = self.program();
         if !command_in_path(&program, self.path_env(path_env), &self.cwd) {
             let hint = match self.argv[0].as_str() {
+                "./node_modules/.bin/vitest"
+                    if !gherkin::harness::npm_has_dependency(&self.cwd, "vitest") =>
+                {
+                    "; a generated parity test runs without it, so create one with `bluffproof init`, or add vitest to package.json"
+                }
                 "./node_modules/.bin/vitest" => "; run `npm ci`",
                 "pytest" => "; install pytest in PATH or .venv/bin",
                 _ => "",
@@ -175,6 +239,14 @@ impl SuitePlan {
             }
         }
 
+        let left_out = match &config.suites {
+            Some(configured) if !options.names.is_empty() => configured
+                .keys()
+                .filter(|name| !options.names.contains(name))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
         let suites = if proof_only {
             Vec::new()
         } else if let Some(configured) = config.suites {
@@ -209,9 +281,21 @@ impl SuitePlan {
             require_suites: !proof_only
                 && (options.require_suites || config.require_suites.unwrap_or(false)),
             filtered_by_name: !options.names.is_empty(),
+            left_out,
+            max_parallel: config
+                .max_parallel_suites
+                .map_or_else(default_parallel_suites, |limit| {
+                    usize::try_from(limit.get()).unwrap_or(usize::MAX)
+                }),
             suites,
         })
     }
+}
+
+/// Half the cores, at least one. Test runners use several threads each, and a suite starved of
+/// CPU can miss its own timeouts.
+fn default_parallel_suites() -> usize {
+    thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1))
 }
 
 pub(crate) fn parity_suites_exist(root: &Path) -> bool {
@@ -402,13 +486,21 @@ fn resolve_elan_dirs(
 }
 
 fn augmented_env(repo_root: &Path) -> Result<(OsString, Option<PathBuf>), String> {
+    augmented_env_from(repo_root, repo_root)
+}
+
+/// `augmented_env`, looking for a project `.elan` at or above `elan_root`.
+fn augmented_env_from(
+    repo_root: &Path,
+    elan_root: &Path,
+) -> Result<(OsString, Option<PathBuf>), String> {
     let mut entries: Vec<PathBuf> = Vec::new();
     let explicit_elan = env::var_os("ELAN_HOME");
     let home = env::var_os("HOME");
     let (elan_bin, elan_home) = if let Some(shared) = shared_elan_home()? {
         (Some(shared.join("bin")), Some(shared))
     } else {
-        resolve_elan_dirs(repo_root, explicit_elan.as_deref(), home.as_deref())
+        resolve_elan_dirs(elan_root, explicit_elan.as_deref(), home.as_deref())
     };
     if let Some(bin) = elan_bin {
         entries.push(bin);
@@ -425,6 +517,19 @@ fn augmented_env(repo_root: &Path) -> Result<(OsString, Option<PathBuf>), String
     let joined = env::join_paths(entries)
         .map_err(|err| format!("failed constructing PATH entries: {err}"))?;
     Ok((joined, elan_home))
+}
+
+/// The search path for `lake` and `lean`. A virtual environment is for the project's test suites:
+/// a `lake` in there must not stand in for the toolchain's.
+fn lean_path_env(path_env: &OsStr, repo_root: &Path) -> OsString {
+    let project_venv = repo_root.join(".venv/bin");
+    let entries = env::split_paths(path_env).filter(|entry| {
+        let is_venv = entry
+            .parent()
+            .is_some_and(|dir| repo_root.join(dir).join("pyvenv.cfg").exists());
+        *entry != project_venv && !is_venv
+    });
+    env::join_paths(entries).unwrap_or_else(|_| path_env.to_owned())
 }
 
 fn shared_elan_home() -> Result<Option<PathBuf>, String> {
@@ -484,28 +589,10 @@ fn resolve_command_in_path(program: &Path, path_env: &OsStr, cwd: &Path) -> Opti
     env::split_paths(path_env).find_map(|dir| available(cwd.join(dir).join(program)))
 }
 
-fn toolchain_installed(elan: &mut Command, toolchain: &str) -> Result<bool, String> {
-    let output = elan
-        .args(["toolchain", "list"])
-        .output()
-        .map_err(|err| format!("cannot list installed Lean toolchains: {err}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "elan toolchain list failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(|line| line.split_whitespace().next() == Some(toolchain)))
-}
-
-/// The oracle `doctor` reports, resolved from the effective Lake configuration the same way
-/// `verify` resolves it, so a `lakefile.lean` project is read through Lake.
+/// The oracle `doctor` reports, resolved from the Lake configuration the same way `verify`
+/// resolves it.
 fn oracle_build_readiness(
     repo_root: &Path,
-    path_env: &OsStr,
-    elan_home: Option<&Path>,
     bluffproof_bin: Option<&OsStr>,
     legacy_bin: Option<&OsStr>,
 ) -> Result<String, String> {
@@ -516,7 +603,7 @@ fn oracle_build_readiness(
             .unwrap_or_else(|| oracle.path.display().to_string()));
     }
     let formal_dir = repo_root.join("formal");
-    let lakefile = load_effective_lake_toml(&formal_dir, path_env, elan_home)?;
+    let lakefile = lake_policy::load(repo_root)?;
     let target = resolve_oracle_target(&formal_dir, &lakefile)?;
     if target.binary.is_file() {
         Ok(format!("built ({})", target.binary.display()))
@@ -529,295 +616,142 @@ fn oracle_build_readiness(
     }
 }
 
-pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
+/// What `doctor` looked at. Prints each check as it runs, or keeps them for the JSON report.
+struct Doctor {
+    json: bool,
+    checks: Vec<Value>,
+    blockers: Vec<Failure>,
+}
+
+impl Doctor {
+    fn check(&mut self, name: &str, status: &str) {
+        if self.json {
+            self.checks.push(json!({"name": name, "status": status}));
+        } else {
+            println!("  {name}: {status}");
+        }
+    }
+
+    fn block(&mut self, code: Code, reason: impl Into<String>) {
+        self.blockers.push(Failure::at(Stage::Doctor, code)(reason));
+    }
+
+    fn verdict(self, root: &Path, toolchain: &str) -> i32 {
+        let code = i32::from(!self.blockers.is_empty()) * 2;
+        if self.json {
+            let details = [
+                ("toolchain".into(), json!(toolchain)),
+                ("checks".into(), Value::Array(self.checks)),
+            ];
+            CommandReport::new("doctor", details.into_iter().collect())
+                .failed(root, &self.blockers)
+                .print();
+        } else if let Some(reason) = self.blockers.first() {
+            eprintln!("Not ready: {reason}");
+        } else {
+            println!("Ready.");
+        }
+        code
+    }
+}
+
+pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions, json: bool) -> i32 {
+    let mut doctor = Doctor {
+        json,
+        checks: Vec::new(),
+        blockers: Vec::new(),
+    };
     let (path_env, elan_home) = match augmented_env(repo_root) {
         Ok(env_pair) => env_pair,
         Err(err) => {
-            eprintln!("error: {err}");
-            return 1;
+            doctor.block(Code::Toolchain, err);
+            return doctor.verdict(repo_root, &read_toolchain(repo_root));
         }
     };
     let toolchain = read_toolchain(repo_root);
 
-    println!("Repository: {}", repo_root.display());
-    println!("Pinned Lean toolchain: {toolchain}");
-    let mut blocker: Option<String> = None;
-    let mut block = |reason: String| {
-        if blocker.is_none() {
-            blocker = Some(reason);
-        }
-    };
-    let mut ready = toolchain_tools_available(&path_env, repo_root, &mut block);
-    if command_in_path(Path::new("elan"), &path_env, repo_root) {
-        let mut elan = Command::new("elan");
-        elan.env("PATH", &path_env).current_dir(repo_root);
-        if let Some(home) = &elan_home {
-            elan.env("ELAN_HOME", home);
-        }
-        match toolchain_installed(&mut elan, &toolchain) {
-            Ok(true) => println!("  Toolchain: installed"),
-            Ok(false) => {
-                println!("  Toolchain: not installed via elan");
-                ready = false;
-                block(format!(
-                    "pinned toolchain {toolchain} is not installed. Run `bluffproof toolchain --local`."
-                ));
-            }
-            Err(err) => {
-                println!("  Toolchain: {err}");
-                ready = false;
-                block(err);
-            }
-        }
+    if !json {
+        println!("Repository: {}", repo_root.display());
+        println!("Pinned Lean toolchain: {toolchain}");
     }
+    toolchain::check(
+        repo_root,
+        &path_env,
+        elan_home.as_deref(),
+        &toolchain,
+        &mut doctor,
+    );
 
     let plan = match SuitePlan::resolve(repo_root, options, false) {
         Ok(plan) => plan,
         Err(err) => {
-            eprintln!("error: {err}");
-            return 2;
+            doctor.block(Code::Config, err);
+            return doctor.verdict(repo_root, &toolchain);
         }
     };
     if let Some(path) = &plan.config_path {
-        println!("  Config: {} (valid)", path.display());
+        doctor.check("Config", &format!("{} (valid)", path.display()));
     } else {
-        println!("  Config: no .bluffproof.toml");
+        doctor.check("Config", "no .bluffproof.toml");
     }
 
+    doctor_openspec(repo_root, options, &mut doctor);
     let bluffproof_bin = env::var_os("BLUFFPROOF_ORACLE_BIN");
     let legacy_bin = env::var_os("LEAN_ORACLE_BIN");
-    match oracle_build_readiness(
-        repo_root,
-        &path_env,
-        elan_home.as_deref(),
-        bluffproof_bin.as_deref(),
-        legacy_bin.as_deref(),
-    ) {
-        Ok(status) => println!("  Oracle: {status}"),
+    match oracle_build_readiness(repo_root, bluffproof_bin.as_deref(), legacy_bin.as_deref()) {
+        Ok(status) => doctor.check("Oracle", &status),
         Err(err) => {
-            println!("  Oracle: {err}");
-            block(err);
+            doctor.check("Oracle", &err);
+            doctor.block(Code::Setup, err);
         }
     }
+    doctor_suites(&plan, &path_env, &mut doctor);
+    doctor.verdict(repo_root, &toolchain)
+}
+
+/// Looks for the program of each suite. None of them runs.
+fn doctor_suites(plan: &SuitePlan, path_env: &OsStr, doctor: &mut Doctor) {
     if plan.suites.is_empty() {
         let status = if plan.require_suites {
             "required but none selected"
         } else {
             "none selected"
         };
-        println!("  Parity suites: {status}");
+        doctor.check("Parity suites", status);
         if plan.require_suites {
-            block("parity suites are required but none are selected.".into());
+            doctor.block(
+                Code::Setup,
+                "parity suites are required but none are selected.",
+            );
         }
     }
     for suite in &plan.suites {
-        match suite.check(&path_env) {
-            Ok(()) => println!(
-                "  Suite {}: {} ({})",
-                suite.name,
-                suite.argv.join(" "),
-                suite.cwd.display()
+        let name = format!("Suite {}", suite.name);
+        match suite.check(path_env) {
+            Ok(()) => doctor.check(
+                &name,
+                &format!("{} ({})", suite.argv.join(" "), suite.cwd.display()),
             ),
             Err(err) => {
-                println!("  Suite {}: {err}", suite.name);
-                block(err);
+                doctor.check(&name, &err);
+                doctor.block(Code::Setup, err);
             }
         }
     }
-    doctor_verdict(ready, blocker)
 }
 
-fn toolchain_tools_available(
-    path_env: &OsStr,
-    repo_root: &Path,
-    block: &mut impl FnMut(String),
-) -> bool {
-    let mut ready = true;
-    for tool in ["lean", "lake"] {
-        let found = command_in_path(Path::new(tool), path_env, repo_root);
-        let status = if found { "available" } else { "missing" };
-        println!("  {tool}: {status}");
-        if !found {
-            ready = false;
-            block(format!(
-                "{tool} is missing. Run `bluffproof toolchain --local`."
-            ));
-        }
-    }
-    ready
-}
-
-fn doctor_verdict(toolchain_ready: bool, blocker: Option<String>) -> i32 {
-    let Some(reason) = blocker else {
-        println!("Ready.");
-        return 0;
-    };
-    eprintln!("Not ready: {reason}");
-    if toolchain_ready { 1 } else { 2 }
-}
-
-pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
-    let toolchain = read_toolchain(repo_root);
-    let home = match scope {
-        InstallScope::Local => match shared_elan_home() {
-            Ok(shared) => Some(shared.unwrap_or_else(|| repo_root.join(".elan"))),
-            Err(err) => {
-                eprintln!("error: {err}");
-                return 1;
+fn doctor_openspec(repo_root: &Path, options: &SuiteOptions, doctor: &mut Doctor) {
+    match gherkin::openspec::load(repo_root, options.config_path.as_deref()) {
+        Ok(project) => {
+            if let Some(openspec) = project.coverage.report(|_| true) {
+                doctor.check("OpenSpec", &openspec.summary("selected"));
             }
-        },
-        InstallScope::Global => env::var_os("ELAN_HOME").map(PathBuf::from),
-    };
-    let default_home = env::var_os("HOME").map(|home| PathBuf::from(home).join(".elan"));
-    let installed_elan = home
-        .as_ref()
-        .or(default_home.as_ref())
-        .map(|home| {
-            home.join("bin")
-                .join(format!("elan{}", env::consts::EXE_SUFFIX))
-        })
-        .filter(|bin| bin.is_file());
-    let path_env = env::var_os("PATH").unwrap_or_default();
-    let elan_bin = installed_elan.or_else(|| {
-        (scope == InstallScope::Global && command_in_path(Path::new("elan"), &path_env, repo_root))
-            .then(|| PathBuf::from("elan"))
-    });
-
-    if let Some(bin) = elan_bin {
-        return finish_toolchain(&bin, home.as_deref(), &toolchain);
-    }
-
-    let temp_dir = match TempDirGuard::new("bluffproof-elan-init") {
-        Ok(dir) => dir,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return 1;
-        }
-    };
-    let tmp_script = temp_dir.path().join("elan-init.sh");
-
-    let download = Command::new("curl")
-        .args(["-fsSL", "--proto", "=https", "--tlsv1.2", "-o"])
-        .arg(&tmp_script)
-        .arg("https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh")
-        .status();
-
-    match download {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            eprintln!("error: curl failed to download elan installer ({status})");
-            return 1;
         }
         Err(err) => {
-            eprintln!("failed to run curl for elan installer: {err}");
-            return 1;
+            doctor.check("OpenSpec", &err);
+            doctor.block(Code::Feature, err);
         }
     }
-
-    if !tmp_script.is_file() {
-        eprintln!("error: elan installer script was not written");
-        return 1;
-    }
-
-    let mut cmd = Command::new("sh");
-    cmd.arg(&tmp_script)
-        .args(["-y", "--no-modify-path", "--default-toolchain"])
-        .arg(&toolchain);
-    if let Some(home) = &home {
-        cmd.env("ELAN_HOME", home);
-    }
-    match cmd.status() {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            eprintln!("error: installation failed ({status})");
-            return 1;
-        }
-        Err(err) => {
-            eprintln!("error: failed to install {toolchain}: {err}");
-            return 1;
-        }
-    }
-    let Some(bin) = home.as_ref().map(|home| {
-        home.join("bin")
-            .join(format!("elan{}", env::consts::EXE_SUFFIX))
-    }) else {
-        eprintln!("error: elan was installed without a home directory");
-        return 1;
-    };
-    finish_toolchain(&bin, home.as_deref(), &toolchain)
-}
-
-fn apply_elan_env(cmd: &mut Command, home: Option<&Path>) {
-    let Some(home) = home else {
-        return;
-    };
-    cmd.env("ELAN_HOME", home);
-    let mut path = home.join("bin").into_os_string();
-    path.push(if cfg!(windows) { ";" } else { ":" });
-    if let Some(existing) = env::var_os("PATH") {
-        path.push(existing);
-    }
-    cmd.env("PATH", path);
-}
-
-/// Downloads the pinned toolchain when elan only recorded its name, then runs `lean` and `lake`.
-fn finish_toolchain(bin: &Path, home: Option<&Path>, toolchain: &str) -> i32 {
-    let mut elan = Command::new(bin);
-    apply_elan_env(&mut elan, home);
-    let listed = match toolchain_installed(&mut elan, toolchain) {
-        Ok(listed) => listed,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return 1;
-        }
-    };
-    if listed && toolchain_commands_run(home).is_ok() {
-        println!("{toolchain} is already installed.");
-        return 0;
-    }
-    let mut install = Command::new(bin);
-    apply_elan_env(&mut install, home);
-    match install.args(["toolchain", "install", toolchain]).status() {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            eprintln!("error: installation failed ({status})");
-            return 1;
-        }
-        Err(err) => {
-            eprintln!("error: failed to install {toolchain}: {err}");
-            return 1;
-        }
-    }
-    if let Err(err) = toolchain_commands_run(home) {
-        eprintln!("error: {err}");
-        return 1;
-    }
-    println!("Installed {toolchain}.");
-    0
-}
-
-fn toolchain_commands_run(home: Option<&Path>) -> Result<(), String> {
-    for tool in ["lean", "lake"] {
-        let mut cmd = Command::new(tool);
-        apply_elan_env(&mut cmd, home);
-        cmd.arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        match cmd.output() {
-            Ok(output) if output.status.success() => {}
-            Ok(output) => {
-                let detail = String::from_utf8_lossy(&output.stderr);
-                let detail = detail.trim();
-                return Err(if detail.is_empty() {
-                    format!("{tool} --version failed ({})", output.status)
-                } else {
-                    format!("{tool} --version failed: {detail}")
-                });
-            }
-            Err(err) => return Err(format!("cannot run {tool}: {err}")),
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn is_valid_slug(slug: &str) -> bool {
@@ -831,17 +765,6 @@ pub(crate) fn is_valid_slug(slug: &str) -> bool {
     chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
         && slug != "oracle-wire"
         && slug != "oracle_wire"
-}
-
-pub(crate) fn write_new_file(path: &Path, content: &str) -> Result<bool, String> {
-    match OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(mut file) => file
-            .write_all(content.as_bytes())
-            .map(|()| true)
-            .map_err(|err| format!("failed writing {}: {err}", path.display())),
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(err) => Err(format!("failed creating {}: {err}", path.display())),
-    }
 }
 
 pub(crate) fn render_dispatch_arm(slug: &str, short_slug: &str, pascal: &str) -> String {
@@ -927,8 +850,11 @@ impl std::str::FromStr for InitLanguage {
     }
 }
 
-const RUST_PARITY_TEMPLATE: &str = r##"use std::io::Write;
+const RUST_PARITY_TEMPLATE: &str = r##"use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 fn evaluate(value: u64) -> String {
     format!(r#"{{"result":{value}}}"#)
@@ -944,43 +870,78 @@ fn matches_lean_oracle() {
         .stdout(Stdio::piped())
         .spawn()
         .expect("start Lean oracle");
-    let values: Vec<_> = (0_u64..99).chain([9_007_199_254_740_991]).collect();
-    for &value in &values {
-        writeln!(
-            oracle.stdin.as_mut().expect("oracle stdin"),
-            r#"{{"spec":"@slug@","input":{{"value":{value}}}}}"#
-        ).expect("write oracle request");
+    let mut requests = oracle.stdin.take().expect("oracle stdin");
+    let stdout = BufReader::new(oracle.stdout.take().expect("oracle stdout"));
+    let (send, replies) = mpsc::channel();
+    std::thread::spawn(move || {
+        for reply in stdout.lines().map_while(Result::ok) {
+            if send.send(reply).is_err() {
+                break;
+            }
+        }
+    });
+    // `bluffproof verify` names this file and compares every line in it with the oracle.
+    let mut report = std::env::var_os("BLUFFPROOF_PARITY_REPORT").map(|path| {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("open parity report")
+    });
+    for value in (0_u64..99).chain([9_007_199_254_740_991]) {
+        let input = format!(r#""spec":"@slug@","input":{{"value":{value}}}"#);
+        writeln!(requests, "{{{input}}}").expect("write oracle request");
+        let expected = replies
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|err| {
+                let _ = oracle.kill();
+                panic!("no oracle reply for input {value} within 30 seconds: {err}")
+            });
+        let actual = evaluate(value);
+        if let Some(report) = &mut report {
+            writeln!(report, r#"{{{input},"actual":{actual}}}"#).expect("write parity report");
+        }
+        assert_eq!(expected, actual, "counterexample input: {value}");
     }
-    let output = oracle.wait_with_output().expect("read oracle responses");
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("UTF-8 response");
-    let responses: Vec<_> = stdout.lines().collect();
-    assert_eq!(responses.len(), values.len());
-    for (expected, value) in responses.into_iter().zip(values) {
-        assert_eq!(expected, evaluate(value), "counterexample input: {value}");
-    }
+    drop(requests);
+    assert!(oracle.wait().expect("wait for oracle").success());
 }
 "##;
 
 const TYPESCRIPT_PARITY_TEMPLATE: &str = r#"import { spawnSync } from "node:child_process";
+import { appendFileSync } from "node:fs";
 import { expect, test } from "vitest";
+
+const ORACLE_TIMEOUT_MS = 30_000;
 
 function evaluate(value: number) {
   return { result: value };
 }
 
-test.skipIf(!process.env.BLUFFPROOF_ORACLE_BIN)("matches the Lean oracle", () => {
+// The test limit is longer than the oracle limit, so a hang names the input that caused it.
+test.skipIf(!process.env.BLUFFPROOF_ORACLE_BIN)("matches the Lean oracle", { timeout: 60_000 }, () => {
   const values = [...Array.from({ length: 99 }, (_, index) => index), Number.MAX_SAFE_INTEGER];
   const input = values.map(value => JSON.stringify({ spec: "@slug@", input: { value } })).join("\n");
   const oracle = spawnSync(process.env.BLUFFPROOF_ORACLE_BIN!, [], {
     input: input + "\n",
     encoding: "utf8",
+    timeout: ORACLE_TIMEOUT_MS,
   });
-  expect(oracle.status, oracle.error?.message ?? oracle.stderr).toBe(0);
-  const responses = oracle.stdout.trim().split("\n").map(line => JSON.parse(line));
+  const replies = (oracle.stdout ?? "").split("\n").slice(0, -1);
+  if (oracle.error) {
+    throw new Error(`no oracle reply for input ${values[replies.length]}: ${oracle.error.message}`);
+  }
+  expect(oracle.status, oracle.stderr).toBe(0);
+  const responses = replies.map(line => JSON.parse(line));
   expect(responses).toHaveLength(values.length);
   for (const [index, value] of values.entries()) {
-    expect(evaluate(value), `counterexample input: ${value}`).toEqual(responses[index]);
+    const actual = evaluate(value);
+    // `bluffproof verify` names this file and compares every line in it with the oracle.
+    if (process.env.BLUFFPROOF_PARITY_REPORT) {
+      const row = JSON.stringify({ spec: "@slug@", input: { value }, actual });
+      appendFileSync(process.env.BLUFFPROOF_PARITY_REPORT, row + "\n");
+    }
+    expect(actual, `counterexample input: ${value}`).toEqual(responses[index]);
   }
 });
 "#;
@@ -991,6 +952,8 @@ import subprocess
 
 import pytest
 
+ORACLE_TIMEOUT_SECONDS = 30
+
 
 def evaluate(value):
     return {"result": value}
@@ -1000,19 +963,37 @@ def _mismatch(value, expected, actual):
     return f"counterexample input: {value}\nexpected: {expected}\nactual: {actual}"
 
 
+def _record(value, actual):
+    # `bluffproof verify` names this file and compares every line in it with the oracle.
+    path = os.environ.get("BLUFFPROOF_PARITY_REPORT")
+    if path:
+        row = {"spec": "@slug@", "input": {"value": value}, "actual": actual}
+        with open(path, "a", encoding="utf-8") as report:
+            report.write(json.dumps(row) + "\n")
+
+
 def test_matches_lean_oracle():
     binary = os.environ.get("BLUFFPROOF_ORACLE_BIN")
     if not binary:
         pytest.skip("run bluffproof verify to supply the Lean oracle")
     values = [*range(99), 9_007_199_254_740_991]
     requests = [json.dumps({"spec": "@slug@", "input": {"value": value}}) for value in values]
-    oracle = subprocess.run(
-        [binary], input="\n".join(requests) + "\n", capture_output=True, text=True, check=True
-    )
+    try:
+        oracle = subprocess.run(
+            [binary],
+            input=("\n".join(requests) + "\n").encode(),
+            stdout=subprocess.PIPE,
+            check=True,
+            timeout=ORACLE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as error:
+        answered = (error.stdout or b"").count(b"\n")
+        raise AssertionError(f"no oracle reply for input {values[answered]}: {error}") from None
     responses = [json.loads(line) for line in oracle.stdout.splitlines()]
     assert len(responses) == len(values)
     for expected, value in zip(responses, values):
         actual = evaluate(value)
+        _record(value, actual)
         assert expected == actual, _mismatch(value, expected, actual)
         assert type(actual.get("result")) is int, _mismatch(value, expected, actual)
 "#;
@@ -1080,7 +1061,7 @@ pub(crate) fn run_init(repo_root: &Path, slug: &str, language: InitLanguage) -> 
         "# Spec: {pascal}\n\n**Status:** Draft\n**Module:** `formal/Specs/{pascal}.lean`.\n\n## Context\n\nDescribe the state-machine problem and the boundary cases this spec pins.\n\n## Wire contract\n\nUnsigned integers in `0 .. 9007199254740991`, `camelCase` keys.\n\n- `SpecInput`: `{{\"value\": uint}}`\n- `SpecOutput`: `{{\"result\": uint}}`\n\n## Rules\n\n- **Rule 1:** Output `result` equals `value`.\n\n## Acceptance tests\n\n### Scenario: Identity round trip\n\n```text\nGiven value = 3\nWhen  evaluating SpecInput\nThen  result = 3\n```\n"
     );
     let lean_spec_content = format!(
-        "import Lean.Data.Json\nimport Specs.OracleWire\n\nnamespace Specs.{pascal}\n\nopen Lean (FromJson Json ToJson)\n\nstructure SpecInput where\n  value : Nat\n  deriving Repr, DecidableEq, FromJson, ToJson\n\nstructure SpecOutput where\n  result : Nat\n  deriving Repr, DecidableEq, FromJson, ToJson\n\ndef evaluate (input : SpecInput) : SpecOutput :=\n  {{ result := input.value }}\n\ndef evalWireJson (j : Json) : Except String Json := do\n  OracleWire.checkExactKeys \"payload\" [\"value\"] j\n  let input ← Lean.fromJson? (α := SpecInput) j\n  OracleWire.checkSafeNat \"payload.value\" input.value\n  pure (Lean.toJson (evaluate input))\n\nexample : evaluate {{ value := 3 }} = {{ result := 3 }} := by\n  decide\n\ntheorem evaluate_identity (x : SpecInput) : (evaluate x).result = x.value := by\n  rfl\n\nend Specs.{pascal}\n"
+        "import Lean.Data.Json\nimport Specs.OracleWire\n\nnamespace Specs.{pascal}\n\nopen Lean (FromJson Json ToJson)\n\nstructure SpecInput where\n  value : Nat\n  deriving Repr, DecidableEq, FromJson, ToJson\n\nstructure SpecOutput where\n  result : Nat\n  deriving Repr, DecidableEq, FromJson, ToJson\n\ndef evaluate (input : SpecInput) : SpecOutput :=\n  {{ result := input.value }}\n\ndef evalWireJson (j : Json) : Except String Json := do\n  OracleWire.checkExactKeys \"payload\" [\"value\"] j\n  let input ← Lean.fromJson? (α := SpecInput) j\n  OracleWire.checkSafeNat \"payload.value\" input.value\n  let output := evaluate input\n  OracleWire.checkSafeNat \"output.result\" output.result\n  pure (Lean.toJson output)\n\nexample : evaluate {{ value := 3 }} = {{ result := 3 }} := by\n  decide\n\ntheorem evaluate_identity (x : SpecInput) : (evaluate x).result = x.value := by\n  rfl\n\nend Specs.{pascal}\n"
     );
     let lean_check_content =
         format!("import Specs.{pascal}\n\n#print axioms Specs.{pascal}.evaluate_identity\n");
@@ -1098,10 +1079,11 @@ pub(crate) fn run_init(repo_root: &Path, slug: &str, language: InitLanguage) -> 
         (&parity_path, &parity_content),
     ];
 
+    let project = ProjectRoot::new(repo_root);
     let mut created = Vec::new();
     let mut existing = Vec::new();
     for (path, content) in files {
-        match create_dir_all_for(path).and_then(|()| write_new_file(path, content)) {
+        match project.write_new(path, content) {
             Ok(true) => created.push(path),
             Ok(false) => existing.push(path),
             Err(err) => {
@@ -1203,336 +1185,6 @@ pub(crate) fn to_pascal_case(slug: &str) -> String {
         .collect()
 }
 
-#[derive(Clone, Copy)]
-enum ReportOutput {
-    Main,
-    Json,
-    GitHub,
-}
-
-impl VerifyOptions {
-    fn report_outputs(&self) -> impl Iterator<Item = (ReportOutput, &Path)> {
-        [
-            (ReportOutput::Main, self.output_path.as_deref()),
-            (ReportOutput::Json, self.json_output_path.as_deref()),
-            (ReportOutput::GitHub, self.github_output_path.as_deref()),
-        ]
-        .into_iter()
-        .filter_map(|(kind, path)| path.map(|path| (kind, path)))
-    }
-}
-
-fn report_destination(path: &Path) -> Result<PathBuf, String> {
-    let path = std::path::absolute(path)
-        .map_err(|err| format!("resolving report path {}: {err}", path.display()))?;
-    Ok(canonical_target(&path).unwrap_or(path))
-}
-
-fn report_path_has_symlink_ancestor(path: &Path) -> bool {
-    path.ancestors().skip(1).any(|ancestor| {
-        let metadata = match fs::symlink_metadata(ancestor) {
-            Ok(metadata) => metadata,
-            Err(err) => return err.kind() != ErrorKind::NotFound,
-        };
-        metadata.is_symlink() && !is_system_path_alias(ancestor)
-    })
-}
-
-fn is_system_path_alias(path: &Path) -> bool {
-    cfg!(target_os = "macos")
-        && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
-        && fs::canonicalize(path).is_ok_and(|target| {
-            path.strip_prefix("/")
-                .is_ok_and(|suffix| target == Path::new("/private").join(suffix))
-        })
-}
-
-fn report_input_refusal(path: &Path) -> String {
-    format!(
-        "refusing to write report output to verification input {}",
-        path.display()
-    )
-}
-
-fn report_file_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt as _;
-                if metadata.nlink() > 1 || metadata.permissions().mode() & 0o111 != 0 {
-                    return Err(report_input_refusal(path));
-                }
-            }
-            Ok(Some(metadata))
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        _ => Err(report_input_refusal(path)),
-    }
-}
-
-struct ProtectedBinaries {
-    paths: BTreeSet<PathBuf>,
-    #[cfg(unix)]
-    identities: BTreeSet<(u64, u64)>,
-}
-
-impl ProtectedBinaries {
-    fn resolve(root: &Path) -> Result<Self, String> {
-        let overrides = ["BLUFFPROOF_ORACLE_BIN", "LEAN_ORACLE_BIN"]
-            .into_iter()
-            .filter_map(env::var_os)
-            .filter_map(|raw| normalize_env_path(&raw));
-        let built = ["bluffproof-oracle", "spec-oracle"].map(|name| {
-            root.join(format!(
-                "formal/.lake/build/bin/{name}{}",
-                env::consts::EXE_SUFFIX
-            ))
-        });
-        let paths = overrides
-            .chain(built)
-            .chain(env::current_exe().ok())
-            .map(|path| report_destination(&path))
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        #[cfg(unix)]
-        let identities = paths
-            .iter()
-            .filter_map(|path| {
-                fs::metadata(path)
-                    .ok()
-                    .filter(fs::Metadata::is_file)
-                    .map(|metadata| file_identity(&metadata))
-            })
-            .collect();
-        Ok(Self {
-            paths,
-            #[cfg(unix)]
-            identities,
-        })
-    }
-
-    fn contains(&self, path: &Path, metadata: Option<&fs::Metadata>) -> bool {
-        if self.paths.contains(path) {
-            return true;
-        }
-        #[cfg(unix)]
-        {
-            metadata.is_some_and(|meta| self.identities.contains(&file_identity(meta)))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = metadata;
-            false
-        }
-    }
-}
-
-#[cfg(unix)]
-fn file_identity(metadata: &fs::Metadata) -> (u64, u64) {
-    use std::os::unix::fs::MetadataExt as _;
-    (metadata.dev(), metadata.ino())
-}
-
-fn validate_report_outputs(
-    root: &Path,
-    opts: &VerifyOptions,
-    plan: &SuitePlan,
-) -> Result<(), String> {
-    if opts.report_outputs().next().is_none() {
-        return Ok(());
-    }
-    let root =
-        fs::canonicalize(root).map_err(|err| format!("resolving {}: {err}", root.display()))?;
-    let inputs = agents::input_paths(&root, opts.suites.config_path.as_deref())?
-        .into_iter()
-        .map(|path| report_destination(&path))
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    let config = report_destination(
-        plan.config_path
-            .as_deref()
-            .unwrap_or(&root.join(".bluffproof.toml")),
-    )?;
-    let resolved_formal = report_destination(&root.join("formal"))?;
-    let resolved_lake = report_destination(&root.join("formal/.lake"))?;
-    let binaries = ProtectedBinaries::resolve(&root)?;
-    let suite_programs = report_suite_programs(&root, opts, plan)?;
-    let mut seen = BTreeSet::new();
-    let mut aliases = None;
-    for (kind, raw_path) in opts.report_outputs() {
-        let absolute = std::path::absolute(raw_path)
-            .map_err(|err| format!("resolving report path {}: {err}", raw_path.display()))?;
-        let refuse = || report_input_refusal(&absolute);
-        let metadata = report_file_metadata(&absolute)?;
-        if report_path_has_symlink_ancestor(&absolute) {
-            return Err(refuse());
-        }
-        let path = canonical_target(&absolute).unwrap_or_else(|| absolute.clone());
-        if !seen.insert(path.clone())
-            || path.starts_with(&resolved_formal)
-            || path.starts_with(&resolved_lake)
-            || binaries.contains(&path, metadata.as_ref())
-            || path == config
-            || suite_programs.contains(&path)
-        {
-            return Err(refuse());
-        }
-        let mut in_inputs = false;
-        for relative in inputs
-            .iter()
-            .filter_map(|input| path.strip_prefix(input).ok())
-        {
-            if is_protected_report_input(relative) {
-                return Err(refuse());
-            }
-            in_inputs |= !agents::ignored_path(relative);
-        }
-        if in_inputs && !is_safe_report_file(&path, kind, opts) {
-            return Err(refuse());
-        }
-        if let Some(metadata) = metadata {
-            let identities = match &aliases {
-                Some(identities) => identities,
-                None => aliases.insert(agents::report_input_aliases(
-                    &root,
-                    opts.suites.config_path.as_deref(),
-                    &is_protected_report_input,
-                )?),
-            };
-            if identities.contains_alias(&path, &metadata) {
-                return Err(refuse());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn is_protected_report_input(relative: &Path) -> bool {
-    [
-        "specs",
-        "src",
-        "tests",
-        "crates",
-        "formal",
-        ".agents",
-        ".claude",
-        ".codex",
-        ".git",
-        ".jj",
-        ".elan",
-        ".venv",
-        "node_modules",
-    ]
-    .iter()
-    .any(|dir| relative.starts_with(dir))
-        || [
-            "AGENTS.md",
-            "CLAUDE.md",
-            "GEMINI.md",
-            "README.md",
-            "CONTRIBUTING.md",
-            "LICENSE",
-        ]
-        .iter()
-        .any(|name| relative == Path::new(name))
-}
-
-fn report_suite_programs(
-    root: &Path,
-    opts: &VerifyOptions,
-    plan: &SuitePlan,
-) -> Result<BTreeSet<PathBuf>, String> {
-    let all_suites = (opts.proof_only || !opts.suites.names.is_empty())
-        .then(|| {
-            SuitePlan::resolve(
-                root,
-                &SuiteOptions {
-                    config_path: opts.suites.config_path.clone(),
-                    ..SuiteOptions::default()
-                },
-                false,
-            )
-            .ok()
-        })
-        .flatten();
-    let suites = &all_suites.as_ref().unwrap_or(plan).suites;
-    let (path_env, _) = augmented_env(root)?;
-    let mut programs = BTreeSet::new();
-    for suite in suites {
-        let program = suite.program();
-        if program.file_name() != Some(program.as_os_str()) {
-            programs.insert(report_destination(&suite.cwd.join(&program))?);
-        }
-        if let Some(resolved) =
-            resolve_command_in_path(&program, suite.path_env(&path_env), &suite.cwd)
-        {
-            programs.insert(report_destination(&resolved)?);
-        }
-    }
-    Ok(programs)
-}
-
-fn is_safe_report_file(path: &Path, kind: ReportOutput, opts: &VerifyOptions) -> bool {
-    let basename = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
-    if matches!(
-        basename,
-        "Cargo.toml"
-            | "Cargo.lock"
-            | "package.json"
-            | "package-lock.json"
-            | "pnpm-lock.yaml"
-            | "yarn.lock"
-            | "pyproject.toml"
-            | "uv.lock"
-            | "poetry.lock"
-            | "tsconfig.json"
-            | "justfile"
-            | "Makefile"
-            | "mise.toml"
-    ) || !matches!(
-        path.extension().and_then(OsStr::to_str),
-        Some("json" | "md" | "markdown" | "txt" | "log" | "out")
-    ) {
-        return false;
-    }
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(err) => return err.kind() == ErrorKind::NotFound,
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    let Ok(source) = fs::read_to_string(path) else {
-        return false;
-    };
-    match kind {
-        ReportOutput::Json => is_bluffproof_json(&source),
-        ReportOutput::Main if opts.format == OutputFormat::Json => is_bluffproof_json(&source),
-        ReportOutput::Main => source.lines().next().is_none_or(|first| {
-            first.starts_with("bluffproof verify PASSED: ")
-                || first.starts_with("bluffproof verify FAILED: ")
-                || first == opts.comment_marker
-        }),
-        ReportOutput::GitHub => {
-            source.is_empty()
-                || source.starts_with("status=passed\nexit-code=")
-                || source.starts_with("status=failed\nexit-code=")
-        }
-    }
-}
-
-fn is_bluffproof_json(source: &str) -> bool {
-    serde_json::from_str::<Value>(source).is_ok_and(|value| {
-        value.get("oracleParity").is_some() && serde_json::from_value::<VerifyReport>(value).is_ok()
-    })
-}
-
-fn reject_report_outputs(report: &mut VerifyReport, error: String) -> i32 {
-    report.preflight_failure = Some("Output");
-    eprintln!("error: {error}");
-    report.failure_excerpt = Some(error);
-    2
-}
-
 pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
     let started = Instant::now();
     let mut report = VerifyReport {
@@ -1547,19 +1199,34 @@ pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
         config_path: opts.suites.config_path.clone(),
         require_suites: false,
         filtered_by_name: false,
+        left_out: Vec::new(),
+        max_parallel: 1,
         suites: Vec::new(),
     };
     if let Err(err) = validate_report_outputs(repo_root, opts, plan.as_ref().unwrap_or(&fallback)) {
-        return reject_report_outputs(&mut report, err);
+        return reject_report_outputs(&mut report, opts, err);
     }
     match plan {
-        Ok(plan) => verify_and_stamp(repo_root, opts, &plan, &mut report, started),
+        Ok(plan) => {
+            report.not_run.suites.clone_from(&plan.left_out);
+            verify_and_stamp(repo_root, opts, &plan, &mut report, started)
+        }
         Err(err) => {
             report.preflight_failure = Some("Config");
             report.failure_excerpt = Some(err);
             report.total_duration_ms = Some(elapsed_ms(started));
-            finalize_verify(&mut report, opts, 2, || Ok(()))
+            let config_path = opts.suites.config_path.as_deref();
+            let code = diagnostics::conclude(repo_root, config_path, &mut report, 2);
+            annotate(repo_root, opts, &report);
+            finalize_verify(&mut report, opts, code, || Ok(()))
         }
+    }
+}
+
+/// The runner reads workflow commands from both streams, and the report goes to stdout.
+fn annotate(root: &Path, opts: &VerifyOptions, report: &VerifyReport) {
+    if opts.github_annotations {
+        eprint!("{}", diagnostics::annotations(root, &report.diagnostics));
     }
 }
 
@@ -1584,7 +1251,7 @@ fn verify_and_stamp(
         .report_outputs()
         .map(|(_, path)| path.to_path_buf())
         .collect::<Vec<_>>();
-    let lake_config = effective_lake_config(root);
+    let lake_config = lake_policy::load(root);
     let lake_outputs = lake_config
         .as_ref()
         .map_or(Ok(None), |lakefile| lake_outputs(root, lakefile));
@@ -1595,9 +1262,12 @@ fn verify_and_stamp(
     let before = should_stamp.then(|| {
         materialize_empty_lake_manifest(root, lake_config.as_ref().ok()).and_then(|()| snapshot())
     });
+    if let Some(Ok(snapshot)) = &before {
+        warn_about_unread(&snapshot.unread);
+    }
     let mut code = verify_project(root, opts, plan, &lake_config, report);
     if let Err(err) = validate_report_outputs(root, opts, plan) {
-        return reject_report_outputs(report, err);
+        return reject_report_outputs(report, opts, err);
     }
     let mut pending = None;
     if code == 0
@@ -1622,6 +1292,8 @@ fn verify_and_stamp(
         }
     }
     report.total_duration_ms = Some(elapsed_ms(started));
+    code = diagnostics::conclude(root, config_path, report, code);
+    annotate(root, opts, report);
     finalize_verify(report, opts, code, || {
         if let Some((before, stamp)) = pending {
             let lake_outputs = lake_outputs.clone()?;
@@ -1634,426 +1306,19 @@ fn verify_and_stamp(
     })
 }
 
-/// What Lake writes when the package `buildDir` is not under `formal/.lake`, which the
-/// fingerprint already skips. Lake 4 resolves `leanLibDir`, `nativeLibDir`, `binDir` and `irDir`
-/// inside `buildDir`, and rewrites the files it accounts for there on every build, so the
-/// snapshots and the stamp leave those files out. Every other file stays an input. An output
-/// directory that holds Lake sources is an error, because leaving it out would hide an edit to
-/// those sources.
-fn lake_outputs(root: &Path, lakefile: &toml::Table) -> Result<Option<LakeOutputs>, String> {
-    let formal_dir = root.join("formal");
-    let package = toml::Value::Table(lakefile.clone());
-    let raw = config_text(&package, "buildDir", ".lake/build", "the package")?;
-    let mut build = formal_dir.clone();
-    push_relative(&mut build, &raw, "the package `buildDir`")?;
-    if build.starts_with(formal_dir.join(".lake")) {
-        return Ok(None);
+/// A session hook must not read a data set or `/usr` because a link in the project says so. The
+/// stamp covers what such a link says and not what it leads to, which the user has to know.
+fn warn_about_unread(links: &[PathBuf]) {
+    for link in links {
+        eprintln!(
+            "warning: {} leads to a place outside the project that is too large to track. After a change there, run `bluffproof verify` again: the session hook does not see it.",
+            link.display()
+        );
     }
-    let output_dir = |key: &str, default: &str| {
-        let mut dir = build.clone();
-        push_relative(
-            &mut dir,
-            &config_text(&package, key, default, "the package")?,
-            &format!("the package `{key}`"),
-        )?;
-        Ok::<_, String>(dir)
-    };
-    let lean_lib_dir = output_dir("leanLibDir", "lib/lean")?;
-    let native_lib_dir = output_dir("nativeLibDir", "lib")?;
-    let bin_dir = output_dir("binDir", "bin")?;
-    let ir_dir = output_dir("irDir", "ir")?;
-    let mut base = formal_dir.clone();
-    push_relative(
-        &mut base,
-        &config_text(&package, "srcDir", ".", "the package")?,
-        "the package",
-    )?;
-    let mut source_roots = vec![base.clone()];
-    for kind in ["lean_lib", "lean_exe"] {
-        for target in lake_targets(lakefile, kind) {
-            let mut dir = base.clone();
-            push_relative(
-                &mut dir,
-                &config_text(target, "srcDir", ".", "a Lake target")?,
-                "a Lake target",
-            )?;
-            if !source_roots.contains(&dir) {
-                source_roots.push(dir);
-            }
-        }
-    }
-    let outputs = [&lean_lib_dir, &native_lib_dir, &bin_dir, &ir_dir];
-    let holds_sources = outputs.iter().any(|output| {
-        std::iter::once(&formal_dir)
-            .chain(&source_roots)
-            .any(|dir| dir.starts_with(output))
-            || files_under(output).is_some_and(|files| {
-                files
-                    .iter()
-                    .any(|file| file.extension().is_some_and(|ext| ext == "lean"))
-            })
-    });
-    if holds_sources {
-        return Err(format!(
-            "the package buildDir `{raw}` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources."
-        ));
-    }
-    let mut files = lake_executables(lakefile, &bin_dir)?;
-    files.extend(lake_native_libraries(
-        lakefile,
-        &native_lib_dir,
-        &lean_lib_dir,
-        &base,
-    )?);
-    let relative = |path: PathBuf| {
-        path.strip_prefix(root)
-            .map(Path::to_path_buf)
-            .map_err(|_| format!("the Lake output {} is outside the project", path.display()))
-    };
-    Ok(Some(LakeOutputs {
-        build_dir: relative(build)?,
-        lean_lib_dir: relative(lean_lib_dir)?,
-        ir_dir: relative(ir_dir)?,
-        bin_dir: relative(bin_dir)?,
-        native_lib_dir: relative(native_lib_dir)?,
-        source_roots: source_roots
-            .into_iter()
-            .map(relative)
-            .collect::<Result<_, _>>()?,
-        files: files.into_iter().map(relative).collect::<Result<_, _>>()?,
-    }))
-}
-
-fn lake_targets<'a>(
-    lakefile: &'a toml::Table,
-    kind: &str,
-) -> impl Iterator<Item = &'a toml::Value> {
-    lakefile
-        .get(kind)
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-}
-
-/// Every declared executable in `bin_dir`. `lake build` in verify builds all of them, not only
-/// the oracle, so each one is a build output.
-fn lake_executables(lakefile: &toml::Table, bin_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut files = Vec::new();
-    for exe in lake_targets(lakefile, "lean_exe") {
-        let raw = config_text(exe, "name", "", "a Lake executable")?;
-        let default = lake_name(&raw).map_or_else(|| raw.clone(), |parts| parts.join("-"));
-        let mut path = bin_dir.to_path_buf();
-        push_relative(
-            &mut path,
-            &config_text(exe, "exeName", &default, "a Lake executable")?,
-            "a Lake executable `exeName`",
-        )?;
-        let mut path = path.into_os_string();
-        path.push(env::consts::EXE_SUFFIX);
-        files.push(PathBuf::from(path));
-    }
-    Ok(files)
-}
-
-/// The static and shared library of each declared library in `native_lib_dir`, and the shared
-/// library in `lean_lib_dir` of each module that belongs to a library with `precompileModules`,
-/// named the way `Lake/Config/LeanLib.lean` and `Module.lean` name them. `base` is the package
-/// `srcDir`. A package name Lake cannot parse accounts for none, so those files stay inputs.
-fn lake_native_libraries(
-    lakefile: &toml::Table,
-    native_lib_dir: &Path,
-    lean_lib_dir: &Path,
-    base: &Path,
-) -> Result<Vec<PathBuf>, String> {
-    let package = toml::Value::Table(lakefile.clone());
-    let raw_package = config_text(&package, "name", "", "the package")?;
-    let Some(package_id) = lake_name(&raw_package).map(|parts| parts.join(".")) else {
-        return Ok(Vec::new());
-    };
-    let prefix = format!("{}_", mangle_text(&package_id));
-    let shared = env::consts::DLL_EXTENSION;
-    let lib_prefixes: &[&str] = if cfg!(windows) {
-        &["", "lib"]
-    } else {
-        &["lib"]
-    };
-    let mut files = Vec::new();
-    // `LeanLib.precompileModules` in Lake v4.36 is the package flag or the library's own.
-    let package_precompiled = package.get("precompileModules") == Some(&toml::Value::Boolean(true));
-    for lib in lake_targets(lakefile, "lean_lib") {
-        let raw = config_text(lib, "name", "", "a Lake library")?;
-        if package_precompiled || lib.get("precompileModules") == Some(&toml::Value::Boolean(true))
-        {
-            let mut src_dir = base.to_path_buf();
-            push_relative(
-                &mut src_dir,
-                &config_text(lib, "srcDir", ".", "a Lake target")?,
-                "a Lake target",
-            )?;
-            for module in LibraryModules::of(lib, &raw)
-                .map(|modules| modules.under(&src_dir))
-                .unwrap_or_default()
-            {
-                files
-                    .push(lean_lib_dir.join(format!("{}.{shared}", mangle_name(&module, &prefix))));
-            }
-        }
-        let configured = config_text(lib, "libName", "", "a Lake library")?;
-        let name = if configured.is_empty() {
-            let Some(parts) = lake_name(&raw) else {
-                continue;
-            };
-            mangle_name(&parts, &prefix)
-        } else {
-            configured
-        };
-        for lib_prefix in lib_prefixes {
-            for file in [
-                format!("{lib_prefix}{name}.a"),
-                format!("{lib_prefix}{name}.a.export"),
-                format!("{lib_prefix}{name}.{shared}"),
-            ] {
-                let mut path = native_lib_dir.to_path_buf();
-                push_relative(&mut path, &file, "a Lake library `libName`")?;
-                files.push(path);
-            }
-        }
-    }
-    Ok(files)
-}
-
-/// A Lake library's `roots` and `globs`, which decide the modules it holds: those
-/// `LeanLibConfig.isBuildableModule` accepts, the predicate `LeanLib.findModule?` uses in Lake
-/// v4.36.
-struct LibraryModules {
-    roots: Vec<Vec<String>>,
-    globs: Vec<(Vec<String>, ModuleGlob)>,
-}
-
-#[derive(Clone, Copy)]
-enum ModuleGlob {
-    One,
-    Submodules,
-    AndSubmodules,
-}
-
-impl LibraryModules {
-    /// The configuration of `lib`, named `raw`, or `None` when a root or glob is not a name Lake
-    /// would parse, so its module libraries stay inputs.
-    fn of(lib: &toml::Value, raw: &str) -> Option<Self> {
-        let names = |key: &str, default: Vec<String>| match lib.get(key) {
-            None => Some(default),
-            Some(toml::Value::Array(items)) => items
-                .iter()
-                .map(|item| item.as_str().map(str::to_owned))
-                .collect(),
-            Some(_) => None,
-        };
-        let roots = names("roots", vec![raw.to_owned()])?;
-        let globs = names("globs", roots.clone())?;
-        Some(Self {
-            roots: roots
-                .iter()
-                .map(|root| lake_name(root))
-                .collect::<Option<_>>()?,
-            globs: globs
-                .iter()
-                .map(|glob| {
-                    let (name, kind) = if let Some(name) = glob.strip_suffix(".+") {
-                        (name, ModuleGlob::Submodules)
-                    } else if let Some(name) = glob.strip_suffix(".*") {
-                        (name, ModuleGlob::AndSubmodules)
-                    } else {
-                        (glob.as_str(), ModuleGlob::One)
-                    };
-                    Some((lake_name(name)?, kind))
-                })
-                .collect::<Option<_>>()?,
-        })
-    }
-
-    fn holds(&self, module: &[String]) -> bool {
-        let matched = |module: &[String]| {
-            self.globs.iter().any(|(name, kind)| match kind {
-                ModuleGlob::One => module == name.as_slice(),
-                ModuleGlob::Submodules => module.len() > name.len() && module.starts_with(name),
-                ModuleGlob::AndSubmodules => module.starts_with(name),
-            })
-        };
-        matched(module)
-            || self
-                .roots
-                .iter()
-                .any(|root| module.starts_with(root) && matched(root))
-    }
-
-    /// The modules with a source under `src_dir` that the library holds.
-    fn under(&self, src_dir: &Path) -> Vec<Vec<String>> {
-        let mut modules = Vec::new();
-        for source in files_under(src_dir).unwrap_or_default() {
-            let Ok(relative) = source.strip_prefix(src_dir) else {
-                continue;
-            };
-            let parts = relative
-                .components()
-                .map(|part| part.as_os_str().to_str())
-                .collect::<Option<Vec<_>>>();
-            let Some(mut parts) = parts.filter(|parts| !parts.contains(&".lake")) else {
-                continue;
-            };
-            let Some(stem) = parts.pop().and_then(|file| file.strip_suffix(".lean")) else {
-                continue;
-            };
-            let module = parts
-                .into_iter()
-                .chain([stem])
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            if self.holds(&module) {
-                modules.push(module);
-            }
-        }
-        modules
-    }
-}
-
-/// `String.Internal.mangle` in Lean 4 `Lean/Compiler/NameMangling.lean`.
-fn mangle_text(text: &str) -> String {
-    use std::fmt::Write as _;
-    let mut mangled = String::new();
-    for ch in text.chars() {
-        let code = u32::from(ch);
-        if ch.is_ascii_alphanumeric() {
-            mangled.push(ch);
-        } else if ch == '_' {
-            mangled.push_str("__");
-        } else if code < 0x100 {
-            let _ = write!(mangled, "_x{code:02x}");
-        } else if code < 0x1_0000 {
-            let _ = write!(mangled, "_u{code:04x}");
-        } else {
-            let _ = write!(mangled, "_U{code:08x}");
-        }
-    }
-    mangled
-}
-
-/// `checkDisambiguation` in `NameMangling.lean`: whether a mangled component could be read as
-/// the escape that ends the component before it.
-fn mangled_needs_disambiguation(mangled: &str) -> bool {
-    let rest = mangled.trim_start_matches('_').as_bytes();
-    let hex = |digits: usize| {
-        rest.len() > digits
-            && rest[1..=digits]
-                .iter()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-    };
-    match rest.first() {
-        None => true,
-        Some(b'x') => hex(2),
-        Some(b'u') => hex(4),
-        Some(b'U') => hex(8),
-        Some(byte) => byte.is_ascii_digit(),
-    }
-}
-
-/// `Name.mangle` in `NameMangling.lean` for a name of string components.
-fn mangle_name(parts: &[String], prefix: &str) -> String {
-    let mut mangled = prefix.to_owned();
-    for (index, part) in parts.iter().enumerate() {
-        let text = mangle_text(part);
-        let ambiguous = mangled_needs_disambiguation(&text);
-        match index.checked_sub(1).map(|previous| &parts[previous]) {
-            None if ambiguous => mangled.push_str("00"),
-            None => {}
-            Some(previous) if ambiguous || previous.ends_with('_') => mangled.push_str("_00"),
-            Some(_) => mangled.push('_'),
-        }
-        mangled.push_str(&text);
-    }
-    mangled
-}
-
-/// Every file under `dir`, without following symlinks. `None` when `dir` does not exist.
-fn files_under(dir: &Path) -> Option<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    let mut pending = vec![dir.to_path_buf()];
-    let mut found_root = false;
-    while let Some(current) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&current) else {
-            continue;
-        };
-        found_root = true;
-        for entry in entries.flatten() {
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => pending.push(entry.path()),
-                Ok(_) => files.push(entry.path()),
-                Err(_) => {}
-            }
-        }
-    }
-    found_root.then_some(files)
-}
-
-/// The effective Lake configuration, read once per run: `lake translate-config` starts Lake for a
-/// `lakefile.lean`. The stamp snapshots and the Lean gates share it, and the gates report an error.
-fn effective_lake_config(root: &Path) -> Result<toml::Table, String> {
-    let formal_dir = root.join("formal");
-    if formal_dir.join("lakefile.lean").is_file() {
-        let (path_env, elan_home) = augmented_env(root)?;
-        load_effective_lake_toml(&formal_dir, &path_env, elan_home.as_deref())
-    } else {
-        load_effective_lake_toml(&formal_dir, OsStr::new(""), None)
-    }
-}
-
-fn snapshot_excluding_lake_outputs(
-    root: &Path,
-    config_path: Option<&Path>,
-    outputs: &[PathBuf],
-    lake_outputs: Option<&LakeOutputs>,
-) -> Result<agents::InputSnapshot, String> {
-    agents::snapshot_with(root, config_path, outputs, lake_outputs)
-}
-
-/// Fails with `INPUTS_CHANGED` and the changed inputs when `snapshot` no longer matches
-/// `expected`. A file in the Lake `buildDir` gets a note, because there it is usually one Lake
-/// wrote that verification does not know about, such as a Windows `.pdb`.
-fn require_snapshot(
-    expected: &agents::InputSnapshot,
-    snapshot: &impl Fn() -> Result<agents::InputSnapshot, String>,
-    lake_outputs: Option<&LakeOutputs>,
-) -> Result<(), String> {
-    const SHOWN: usize = 5;
-    let current = snapshot()?;
-    if current.fingerprint == expected.fingerprint {
-        return Ok(());
-    }
-    let changes = expected.changes(&current);
-    if changes.is_empty() {
-        return Err(INPUTS_CHANGED.into());
-    }
-    let mut named = changes
-        .iter()
-        .take(SHOWN)
-        .map(|path| match lake_outputs {
-            Some(outputs) if path.starts_with(&outputs.build_dir) => format!(
-                "`{}` (in the Lake buildDir `{}`, but not a file verification knows Lake writes)",
-                path.display(),
-                outputs.build_dir.display()
-            ),
-            _ => format!("`{}`", path.display()),
-        })
-        .collect::<Vec<_>>();
-    if changes.len() > SHOWN {
-        named.push(format!("and {} more", changes.len() - SHOWN));
-    }
-    Err(format!("{INPUTS_CHANGED} Changed: {}.", named.join(", ")))
 }
 
 /// Writes the manifest Lake would create on its first build of a package without dependencies,
-/// so that build does not change the verification inputs. `lakefile` is the effective
-/// configuration, translated from `lakefile.lean` when that file exists.
+/// so that build does not change the verification inputs.
 fn materialize_empty_lake_manifest(
     root: &Path,
     lakefile: Option<&toml::Table>,
@@ -2080,7 +1345,7 @@ fn materialize_empty_lake_manifest(
     // package keeps the template name.
     let name = name.unwrap_or_else(|| String::from("formal"));
     if !path.exists() {
-        write_new_file(&path, &empty_lake_manifest(&name)?)?;
+        ProjectRoot::new(root).write_new(&path, &empty_lake_manifest(&name)?)?;
     }
     Ok(())
 }
@@ -2099,6 +1364,102 @@ fn empty_lake_manifest(name: &str) -> Result<String, String> {
         .map_err(|err| format!("serializing the empty Lake manifest: {err}"))
 }
 
+/// The search path for suites, the elan home and the search path for Lean, or the exit code of a
+/// run without a usable toolchain.
+fn lean_environment(
+    repo_root: &Path,
+    fresh: bool,
+    report: &mut VerifyReport,
+) -> Result<(OsString, Option<PathBuf>, OsString), i32> {
+    // A toolchain in the project is as easy to replace as the build output next to it.
+    let elan_root = if fresh { Path::new("/") } else { repo_root };
+    let (path_env, elan_home) = match augmented_env_from(repo_root, elan_root) {
+        Ok(env_pair) => env_pair,
+        Err(err) => {
+            report.preflight_failure = Some("Toolchain");
+            report.failure_excerpt = Some(err);
+            return Err(1);
+        }
+    };
+    if let Err(err) = lake_policy::check_toolchain(&report.toolchain) {
+        report.preflight_failure = Some("Toolchain");
+        report.failure_excerpt = Some(err);
+        return Err(1);
+    }
+    let lean_path = lean_path_env(&path_env, repo_root);
+    if !command_in_path(Path::new("lake"), &lean_path, repo_root) {
+        report.preflight_failure = Some("Toolchain");
+        report.failure_excerpt = Some(format!(
+            "'lake' not found. Install Lean 4 ({}) with `bluffproof toolchain{}",
+            report.toolchain,
+            if fresh {
+                "`. --fresh does not use the project's .elan."
+            } else {
+                " --local`."
+            }
+        ));
+        return Err(2);
+    }
+    let project = project_top(repo_root);
+    let commands = ["lake", "lean"]
+        .map(|tool| resolve_command_in_path(Path::new(tool), &lean_path, repo_root));
+    let in_project = commands
+        .iter()
+        .flatten()
+        .chain(&elan_home)
+        .any(|path| leads_into(path, &project));
+    let planted = commands
+        .iter()
+        .flatten()
+        .chain(&elan_home)
+        .try_for_each(|path| toolchain::refuse_tracked(repo_root, path));
+    if let Err(err) = planted {
+        report.preflight_failure = Some("Toolchain");
+        report.failure_excerpt = Some(err);
+        return Err(1);
+    }
+    report.toolchain_path = commands[0].as_ref().map(|path| path.display().to_string());
+    report.toolchain_in_project = in_project.then_some(true);
+    Ok((path_env, elan_home, lean_path))
+}
+
+/// The top of the Git repository that holds the project, or the project directory outside of one,
+/// with its links resolved.
+fn project_top(repo_root: &Path) -> PathBuf {
+    let written = || {
+        repo_root
+            .canonicalize()
+            .unwrap_or_else(|_| repo_root.to_path_buf())
+    };
+    Repository::find(repo_root).map_or_else(|_| written(), |(found, _)| found.top)
+}
+
+/// Whether `path` is below `dir` as it is written or with its links followed. A link in the
+/// project is as easy to change as a file.
+fn leads_into(path: &Path, dir: &Path) -> bool {
+    let resolved = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let dir = [dir.to_path_buf(), resolved(dir)];
+    let paths = [path.to_path_buf(), resolved(path)];
+    // The parent directories of the path may be links as well.
+    let parent = path.parent().map(resolved);
+    paths
+        .iter()
+        .chain(&parent)
+        .any(|path| dir.iter().any(|dir| path.starts_with(dir)))
+}
+
+/// Names the toolchain that checked the proofs, on stderr too when the project holds it.
+fn note_toolchain(repo_root: &Path, tools: &LeanTools, report: &mut VerifyReport) {
+    let sysroot = tools.sysroot();
+    if leads_into(sysroot, &project_top(repo_root)) {
+        report.toolchain_in_project = Some(true);
+    }
+    report.toolchain_path = Some(sysroot.display().to_string());
+    if report.toolchain_in_project == Some(true) {
+        eprintln!("warning: {TOOLCHAIN_IN_PROJECT}");
+    }
+}
+
 fn verify_project(
     repo_root: &Path,
     opts: &VerifyOptions,
@@ -2106,45 +1467,41 @@ fn verify_project(
     lakefile: &Result<toml::Table, String>,
     report: &mut VerifyReport,
 ) -> i32 {
-    let (path_env, elan_home) = match augmented_env(repo_root) {
-        Ok(env_pair) => env_pair,
-        Err(err) => {
-            report.preflight_failure = Some("Toolchain");
-            report.failure_excerpt = Some(err);
-            return 1;
-        }
+    let tools = match lean_environment(repo_root, opts.fresh, report) {
+        Ok(tools) => tools,
+        Err(code) => return code,
     };
-    if !command_in_path(Path::new("lake"), &path_env, repo_root) {
-        report.preflight_failure = Some("Toolchain");
-        report.failure_excerpt = Some(format!(
-            "'lake' not found. Install Lean 4 ({}) with `bluffproof toolchain --local`.",
-            report.toolchain
-        ));
-        return 2;
-    }
-    let Some(gates) = run_lean_gates(
+    let (path_env, elan_home, lean_path) = tools;
+    // The copy of a fresh run holds the oracle, so it lives until the suites are done.
+    let Some((_fresh, gates)) = lean_gates_in_place(
         repo_root,
-        opts.spec_filter.as_deref(),
-        opts.suites.config_path.as_deref(),
+        opts,
         lakefile,
-        &path_env,
+        &lean_path,
         elan_home.as_deref(),
         report,
     ) else {
         return 1;
     };
+    note_toolchain(repo_root, &gates.tools, report);
     if opts.proof_only {
         report.passed = true;
         return 0;
     }
+    let inputs = match plan_parity_inputs(repo_root, plan, &gates) {
+        Ok(inputs) => inputs,
+        Err(err) => return parity_failed(report, err),
+    };
     let parity_specs = ParityFeatures {
         selected: &gates.checked.features,
+        inputs: &inputs,
         all_slugs: &gates.checked.all_slugs,
         filtered_by_spec: opts.spec_filter.is_some(),
         classic_scope: Some(ClassicScope {
             selected: &gates.selected_classic_stems,
             all: &gates.all_classic_stems,
             routes: &gates.route_stems,
+            support: &gates.support_stems,
         }),
     };
     let bluffproof_bin = env::var_os("BLUFFPROOF_ORACLE_BIN");
@@ -2159,6 +1516,13 @@ fn verify_project(
         .ok()
         .filter(|o| o.override_var.is_some())
         .cloned();
+    if let Some(oracle) = &override_used {
+        report.oracle_override_unmatched = !matches_built_oracle(oracle, &gates.oracle);
+        if plan.require_suites && !plan.suites.is_empty() && report.oracle_override_unmatched {
+            mark_oracle_override(report, oracle);
+            return parity_failed(report, unmatched_override_error(oracle, &gates.oracle));
+        }
+    }
     let code = run_parity(
         repo_root,
         oracle.map(|o| o.path),
@@ -2168,13 +1532,117 @@ fn verify_project(
         elan_home.as_deref(),
         report,
     );
-    if !report.suites.is_empty()
-        && let Some(oracle) = &override_used
-    {
-        report.oracle_override_unmatched = !matches_built_oracle(oracle, &gates.oracle);
-        mark_oracle_override(report, oracle);
+    if let Some(oracle) = &override_used {
+        if report.suites.is_empty() {
+            report.oracle_override_unmatched = false;
+        } else {
+            mark_oracle_override(report, oracle);
+        }
     }
     code
+}
+
+fn plan_parity_inputs(
+    repo_root: &Path,
+    plan: &SuitePlan,
+    gates: &LeanGateResult,
+) -> Result<ParityInputs, String> {
+    if plan.suites.is_empty() {
+        return Ok(ParityInputs::default());
+    }
+    ParityInputs::plan(
+        repo_root,
+        &gates.checked.features,
+        &gates.checked.all_slugs,
+        |sampled| {
+            inputs::model_constants(sampled, |modules| {
+                gates
+                    .tools
+                    .run_lean(inputs::EXTRACTOR, modules, "the model constant extractor")
+            })
+        },
+    )
+}
+
+fn unmatched_override_error(oracle: &ParityOracle, built: &Result<OracleTarget, String>) -> String {
+    let var = oracle.override_var.unwrap_or("BLUFFPROOF_ORACLE_BIN");
+    let built = match built {
+        Ok(target) => format!("the oracle this run built, {}", target.binary.display()),
+        Err(err) => format!("an oracle this run built ({err})"),
+    };
+    format!(
+        "{var}={} does not match {built}, so parity with it says nothing about the proven model. Unset {var} to test against the built oracle; required suites (--require-suites or require_suites) accept only the built oracle",
+        oracle.path.display()
+    )
+}
+
+/// Runs the Lean stages in the project or, with `--fresh`, in the returned copy of it.
+fn lean_gates_in_place(
+    repo_root: &Path,
+    opts: &VerifyOptions,
+    lakefile: &Result<toml::Table, String>,
+    lean_path: &OsStr,
+    elan_home: Option<&Path>,
+    report: &mut VerifyReport,
+) -> Option<(Option<fresh::FreshProject>, LeanGateResult)> {
+    let fresh = match fresh_project(repo_root, opts, lakefile, report) {
+        Ok(fresh) => fresh,
+        Err(err) => {
+            report.lake_build = GateStatus::Failed;
+            report.failure_excerpt = Some(err.message.clone());
+            report.failure = Some(err);
+            return None;
+        }
+    };
+    let mut cache = match ProofCache::open(repo_root, opts) {
+        Ok(cache) => cache,
+        Err(err) => return save_proofs_failed(report, &err),
+    };
+    let gates = run_lean_gates(
+        fresh.as_ref().map_or(repo_root, fresh::FreshProject::root),
+        opts,
+        lakefile,
+        (lean_path, elan_home),
+        &mut cache,
+        report,
+    );
+    report.proof_cache = cache.report.take();
+    if let (None, Some(fresh)) = (&gates, &fresh) {
+        let failure = report.failure.as_mut().map(|failure| &mut failure.message);
+        for text in report.failure_excerpt.iter_mut().chain(failure) {
+            *text = fresh.in_project(text);
+        }
+    }
+    let mut gates = gates?;
+    gates.cache = Some(cache);
+    Some((fresh, gates))
+}
+
+fn save_proofs_failed<T>(report: &mut VerifyReport, reason: &str) -> Option<T> {
+    report.preflight_failure = Some("Proof Cache");
+    report.failure_excerpt = Some(format!("--save-proofs saved nothing: {reason}"));
+    None
+}
+
+/// The copy `--fresh` builds in. An invalid Lake configuration is left to the Lean stages, which
+/// name it and stop before they build.
+fn fresh_project(
+    repo_root: &Path,
+    opts: &VerifyOptions,
+    lakefile: &Result<toml::Table, String>,
+    report: &VerifyReport,
+) -> Result<Option<fresh::FreshProject>, Failure> {
+    let Some(lakefile) = lakefile.as_ref().ok().filter(|_| opts.fresh) else {
+        return Ok(None);
+    };
+    if report.toolchain_in_project == Some(true) {
+        return Err(Failure::at(Stage::LakeBuild, Code::Toolchain)(
+            "`lake` or `lean` comes from inside the project, which --fresh does not trust. Install the toolchain with `bluffproof toolchain`, or set BLUFFPROOF_ELAN_HOME to one outside the project.",
+        ));
+    }
+    fresh::FreshProject::copy(repo_root, opts.suites.config_path.as_deref(), lakefile)
+        .map(Some)
+        .map_err(Failure::at(Stage::LakeBuild, Code::Internal))
 }
 
 /// Whether `oracle` holds the same bytes as the artifact this run built. A missing target or a
@@ -2194,6 +1662,8 @@ struct ClassicScope<'a> {
     selected: &'a [String],
     all: &'a [String],
     routes: &'a gherkin::compiler::MainRouteMap,
+    /// Modules that only support other specs, so a suite owes them no evidence.
+    support: &'a BTreeSet<String>,
 }
 
 struct LeanGateResult {
@@ -2201,12 +1671,18 @@ struct LeanGateResult {
     selected_classic_stems: Vec<String>,
     all_classic_stems: Vec<String>,
     route_stems: gherkin::compiler::MainRouteMap,
+    support_stems: BTreeSet<String>,
     oracle: Result<OracleTarget, String>,
+    tools: LeanTools,
+    /// Holds the oracle and the modules of saved proofs until the suites are done.
+    cache: Option<ProofCache>,
 }
 
 #[derive(Clone, Copy)]
 struct ParityFeatures<'a> {
     selected: &'a [FeatureSpec],
+    /// The inputs every suite must compare, whatever else it generates.
+    inputs: &'a ParityInputs,
     all_slugs: &'a [String],
     filtered_by_spec: bool,
     classic_scope: Option<ClassicScope<'a>>,
@@ -2215,8 +1691,11 @@ struct ParityFeatures<'a> {
 #[cfg(test)]
 impl<'a> ParityFeatures<'a> {
     fn slice(selected: &'a [FeatureSpec]) -> Self {
+        static NONE: std::sync::LazyLock<ParityInputs> =
+            std::sync::LazyLock::new(ParityInputs::default);
         Self {
             selected,
+            inputs: &NONE,
             all_slugs: &[],
             filtered_by_spec: false,
             classic_scope: None,
@@ -2237,6 +1716,12 @@ fn empty_suite_parity(require_suites: bool, report: &mut VerifyReport) -> i32 {
     0
 }
 
+fn parity_failed(report: &mut VerifyReport, reason: String) -> i32 {
+    report.oracle_parity = GateStatus::Failed;
+    report.failure_excerpt = Some(reason);
+    1
+}
+
 fn run_parity(
     root: &Path,
     oracle_bin: Result<PathBuf, String>,
@@ -2251,85 +1736,323 @@ fn run_parity(
         return empty_suite_parity(plan.require_suites, report);
     }
 
-    let mut aliases = BTreeMap::new();
-    for feature in features {
-        let slug = feature.slug.as_str();
-        aliases.insert(slug, slug);
-        aliases.insert(strip_numeric_prefix(slug), slug);
-    }
-    let suite_runs =
-        match plan_suite_requirements(&plan.suites, specs, &aliases, plan.filtered_by_name) {
-            Ok(runs) => runs,
-            Err(err) => {
-                report.oracle_parity = GateStatus::Failed;
-                report.failure_excerpt = Some(err);
-                return 1;
-            }
-        };
-    let active_slugs: BTreeSet<&str> = specs.all_slugs.iter().map(String::as_str).collect();
-    if let Err(err) = gherkin::harness::check_no_orphan_harnesses(root, &active_slugs) {
-        report.oracle_parity = GateStatus::Failed;
-        report.failure_excerpt = Some(err);
-        return 1;
-    }
+    let aliases = slug_aliases(features.iter().map(|feature| feature.slug.as_str()));
+    let suite_runs = match prepare_suites(root, plan, specs, &aliases) {
+        Ok((runs, warnings)) => {
+            report.warnings.extend(warnings);
+            runs
+        }
+        Err(err) => return parity_failed(report, err),
+    };
     if suite_runs.is_empty() {
         return empty_suite_parity(plan.require_suites, report);
     }
-    let mut covered_features = Vec::new();
-    let mut seen_covered = BTreeSet::new();
-    for (_, requirements) in &suite_runs {
-        for &feature in &requirements.targets {
-            if seen_covered.insert(feature.slug.as_str()) {
-                covered_features.push(feature);
+    let oracle = match oracle_bin.and_then(|binary| TrustedOracle::new(root, binary)) {
+        Ok(oracle) => oracle,
+        Err(err) => return parity_failed(report, err),
+    };
+    let runs = run_in_order(&suite_runs, plan.max_parallel, |(suite, requirements)| {
+        run_suite(suite, &oracle, path_env, elan_home, requirements)
+    });
+    let tested = record_suites(root, specs, runs, report);
+    report.uncompared = uncompared(specs, report);
+    let all_suites_ok = report.suites.iter().all(|s| s.passed);
+    if all_suites_ok
+        && !plan.filtered_by_name
+        && let Err(err) = check_generated_tests_ran(root, features, &tested)
+    {
+        return parity_failed(report, err);
+    }
+    report.passed = all_suites_ok;
+    if all_suites_ok {
+        report.oracle_parity = GateStatus::Passed;
+        return 0;
+    }
+    report.oracle_parity = GateStatus::Failed;
+    if report.failure_excerpt.is_none() {
+        report.failure_excerpt = Some(failed_suites(report));
+    }
+    1
+}
+
+/// Each slug by itself and by its name without the number in front.
+fn slug_aliases<'a>(slugs: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str, &'a str> {
+    let mut aliases = BTreeMap::new();
+    for slug in slugs {
+        aliases.insert(slug, slug);
+        aliases.insert(strip_numeric_prefix(slug), slug);
+    }
+    aliases
+}
+
+type SuiteRuns<'a> = Vec<(&'a Suite, ParityRequirements<'a>)>;
+
+/// The suites to run with what each must show, after the checks of the parity tests themselves,
+/// and what those checks warn about.
+fn prepare_suites<'a>(
+    root: &Path,
+    plan: &'a SuitePlan,
+    specs: ParityFeatures<'a>,
+    aliases: &'a BTreeMap<&'a str, &'a str>,
+) -> Result<(SuiteRuns<'a>, Vec<String>), String> {
+    check_cargo_targets(root, specs.selected)?;
+    let runs = plan_suite_requirements(&plan.suites, specs, aliases, plan.filtered_by_name)?;
+    let active_slugs: BTreeSet<&str> = specs.all_slugs.iter().map(String::as_str).collect();
+    gherkin::harness::check_no_orphan_harnesses(root, &active_slugs)?;
+    let mut seen = BTreeSet::new();
+    let covered: Vec<&FeatureSpec> = runs
+        .iter()
+        .flat_map(|(_, requirements)| requirements.targets.iter().copied())
+        .filter(|feature| seen.insert(feature.slug.as_str()))
+        .collect();
+    let warnings = if covered.is_empty() {
+        Vec::new()
+    } else {
+        gherkin::harness::check_production_adapters(root, &covered, plan.config_path.as_deref())?
+    };
+    Ok((runs, warnings))
+}
+
+/// Adds the finished suites to the report. Returns the slug and language of each generated parity
+/// test that ran.
+fn record_suites(
+    root: &Path,
+    specs: ParityFeatures<'_>,
+    runs: Vec<(SuiteReportEntry, SuiteObservations)>,
+    report: &mut VerifyReport,
+) -> BTreeSet<(String, String)> {
+    let mut tested = BTreeSet::new();
+    for (mut entry, observed) in runs {
+        report.suite_facts.insert(
+            entry.language.clone(),
+            SuiteFacts {
+                failing: observed.failing.clone(),
+                exited_zero: observed.exited_zero,
+            },
+        );
+        for note in save_failing_inputs(root, specs.selected, &observed.failing) {
+            entry.detail.push('\n');
+            entry.detail.push_str(&note);
+        }
+        count_comparisons(report, specs, &observed.compared);
+        tested.extend(observed.tested);
+        report.suites.push(entry);
+    }
+    tested
+}
+
+/// The output of every suite that failed.
+fn failed_suites(report: &VerifyReport) -> String {
+    let failed = report.suites.iter().filter(|suite| !suite.passed);
+    failed
+        .map(|suite| format!("{}\n{}", suite_failure_header(suite), suite.detail))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The specs that no passing suite compared, which `--suite` allows. A module that only supports
+/// other specs needs no comparison.
+fn uncompared(specs: ParityFeatures<'_>, report: &VerifyReport) -> Vec<String> {
+    let classic = specs.classic_scope.into_iter().flat_map(|classic| {
+        classic
+            .selected
+            .iter()
+            .filter(|stem| !classic.support.contains(*stem))
+    });
+    let expected: BTreeSet<_> = specs
+        .selected
+        .iter()
+        .map(|feature| &feature.module)
+        .chain(classic)
+        .map(|stem| format_spec_module_name(stem))
+        .collect();
+    report
+        .specs
+        .iter()
+        .filter(|spec| spec.comparisons == 0 && expected.contains(&spec.module_name))
+        .map(|spec| spec.module_name.clone())
+        .collect()
+}
+
+/// Adds what a passing suite compared to the report and to the spec each route evaluates.
+fn count_comparisons(
+    report: &mut VerifyReport,
+    specs: ParityFeatures<'_>,
+    compared: &BTreeMap<String, usize>,
+) {
+    for (route, count) in compared {
+        report.comparisons += count;
+        let feature = specs.selected.iter().find(|feature| feature.slug == *route);
+        let owner = feature.map(|feature| feature.module.as_str()).or_else(|| {
+            let routes = &specs.classic_scope?.routes.routes;
+            routes.get(route)?.as_deref()
+        });
+        let module = owner.map(format_spec_module_name);
+        if let Some(spec) = report
+            .specs
+            .iter_mut()
+            .find(|spec| Some(&spec.module_name) == module.as_ref())
+        {
+            spec.comparisons += count;
+        }
+    }
+}
+
+/// Runs `job` on every item with at most `limit` threads and returns the results in item order.
+fn run_in_order<T: Sync, R: Send>(
+    items: &[T],
+    limit: usize,
+    job: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let workers = limit.clamp(1, items.len().max(1));
+    if workers == 1 {
+        return items.iter().map(job).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<(usize, R)> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(index) else {
+                            return done;
+                        };
+                        done.push((index, job(item)));
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| match handle.join() {
+                Ok(done) => done,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    });
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Adds the failing inputs a suite reported to `specs/corpus`, and returns a note per feature.
+fn save_failing_inputs(
+    root: &Path,
+    features: &[FeatureSpec],
+    failing: &[(String, Value)],
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    for feature in features {
+        let found: Vec<Value> = failing
+            .iter()
+            .filter(|(slug, _)| *slug == feature.slug)
+            .map(|(_, input)| input.clone())
+            .collect();
+        if !found.is_empty() {
+            notes.push(
+                inputs::save_failing_inputs(root, feature, &found)
+                    .unwrap_or_else(|err| format!("Could not save the failing input: {err}")),
+            );
+        }
+    }
+    notes
+}
+
+/// Cargo runs a file in `tests/` unless the manifest says otherwise. `autotests = false`, or an
+/// entry with the test's name and another file, keeps an unchanged parity test from running.
+fn check_cargo_targets(root: &Path, features: &[FeatureSpec]) -> Result<(), String> {
+    let manifest = root.join("Cargo.toml");
+    let source = match fs::read_to_string(&manifest) {
+        Ok(source) => source,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("cannot read Cargo.toml: {err}")),
+    };
+    // Cargo reports a manifest it cannot read.
+    let Ok(manifest) = source.parse::<toml::Table>() else {
+        return Ok(());
+    };
+    let Some(package) = manifest.get("package") else {
+        return Ok(());
+    };
+    let automatic = package.get("autotests").and_then(toml::Value::as_bool) != Some(false);
+    let targets: Vec<&toml::Value> = manifest
+        .get("test")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .collect();
+    for feature in features {
+        let tests = gherkin::harness::generated_tests(root, feature);
+        for (_, path) in tests
+            .iter()
+            .filter(|(_, path)| path.extension().is_some_and(|extension| extension == "rs"))
+        {
+            let (Some(stem), Ok(relative)) = (path.file_stem(), path.strip_prefix(root)) else {
+                continue;
+            };
+            let text = |target: &toml::Value, key: &str| {
+                target
+                    .get(key)
+                    .and_then(toml::Value::as_str)
+                    .map(PathBuf::from)
+            };
+            let named =
+                |target: &toml::Value| text(target, "name").is_some_and(|name| name == stem);
+            let runs_it = |target: &toml::Value| {
+                text(target, "path").map_or_else(
+                    || named(target),
+                    |path| {
+                        let written = path
+                            .components()
+                            .filter(|part| *part != std::path::Component::CurDir);
+                        written.eq(relative.components())
+                    },
+                )
+            };
+            let off = |target: &&&toml::Value| {
+                target.get("test").and_then(toml::Value::as_bool) == Some(false)
+            };
+            let problem = if targets
+                .iter()
+                .any(|target| named(target) && !runs_it(target))
+            {
+                "a [[test]] entry gives its name to another file"
+            } else if targets.iter().filter(off).any(|target| runs_it(target)) {
+                "its [[test]] entry has `test = false`"
+            } else if !automatic && !targets.iter().any(|target| runs_it(target)) {
+                "`autotests = false` turns it off and no [[test]] entry names it"
+            } else {
+                continue;
+            };
+            return Err(format!(
+                "Cargo does not run the parity test {}: {problem}. Correct Cargo.toml.",
+                relative.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Fails when a generated parity test exists that no suite ran, such as the Rust test of a
+/// project whose `[suites]` table only names TypeScript.
+fn check_generated_tests_ran(
+    root: &Path,
+    features: &[FeatureSpec],
+    tested: &BTreeSet<(String, String)>,
+) -> Result<(), String> {
+    for feature in features {
+        for (tag, path) in gherkin::harness::generated_tests(root, feature) {
+            if !tested.contains(&(feature.slug.clone(), tag.to_owned())) {
+                let path = path.strip_prefix(root).unwrap_or(&path).display();
+                return Err(format!(
+                    "{path} is a generated parity test, but no suite ran it, so the {tag} implementation of {:?} is unchecked. Add a suite that runs it to `[suites]` in .bluffproof.toml, or delete the file if the project has no {tag} implementation.",
+                    feature.slug
+                ));
             }
         }
     }
-    if !covered_features.is_empty()
-        && let Err(err) = gherkin::harness::check_production_adapters(
-            root,
-            &covered_features,
-            plan.config_path.as_deref(),
-        )
-    {
-        report.oracle_parity = GateStatus::Failed;
-        report.failure_excerpt = Some(err);
-        return 1;
-    }
-
-    let oracle_bin = match oracle_bin {
-        Ok(path) => path,
-        Err(err) => {
-            report.oracle_parity = GateStatus::Failed;
-            report.failure_excerpt = Some(err);
-            return 1;
-        }
-    };
-    report
-        .suites
-        .extend(suite_runs.into_iter().map(|(suite, requirements)| {
-            run_suite_cmd(suite, &oracle_bin, path_env, elan_home, &requirements)
-        }));
-
-    let all_suites_ok = report.suites.iter().all(|s| s.passed);
-    report.oracle_parity = if all_suites_ok {
-        GateStatus::Passed
-    } else {
-        GateStatus::Failed
-    };
-    report.passed = all_suites_ok;
-
-    if !report.passed && report.failure_excerpt.is_none() {
-        let details = report
-            .suites
-            .iter()
-            .filter(|s| !s.passed)
-            .map(|s| format!("{}\n{}", suite_failure_header(s), s.detail))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        report.failure_excerpt = Some(details);
-    }
-
-    i32::from(!report.passed)
+    Ok(())
 }
 
 /// The routes whose replies count for `stem`: those whose arm is proven to evaluate it.
@@ -2416,15 +2139,20 @@ fn resolve_classic_spec_scope(
     require_owned_routes(suite_name, spec, stem, classic).map(|routes| Some((stem.clone(), routes)))
 }
 
-/// Under `--spec`, a suite without a `spec` key proves each selected classic module separately,
-/// counting only replies on routes proven to evaluate that module.
+/// A suite without a `spec` key proves each selected classic module separately, counting only
+/// evidence on routes proven to evaluate that module. Support modules are left out, unless
+/// nothing else is selected.
 fn unscoped_classic_groups(
     suite_name: &str,
+    has_targets: bool,
     classic: ClassicScope<'_>,
 ) -> Result<Vec<(String, BTreeSet<String>)>, String> {
+    let supports = |stem: &String| classic.support.contains(stem);
+    let nothing_else = !has_targets && classic.selected.iter().all(supports);
     classic
         .selected
         .iter()
+        .filter(|stem| nothing_else || !supports(stem))
         .map(|stem| {
             require_owned_routes(suite_name, stem, stem, classic)
                 .map(|routes| (stem.clone(), routes))
@@ -2432,34 +2160,7 @@ fn unscoped_classic_groups(
         .collect()
 }
 
-/// Without `--spec`, a suite without a `spec` key counts only replies on routes proven to
-/// evaluate some classic module, so a custom or unproven arm adds no evidence.
-fn unscoped_classic_union(
-    suite_name: &str,
-    classic: ClassicScope<'_>,
-) -> Result<Vec<(String, BTreeSet<String>)>, String> {
-    if let Some(reason) = &classic.routes.unproven {
-        return Err(format!(
-            "suite {suite_name:?} has no `spec` key, and no oracle route can be credited to a spec: {reason}"
-        ));
-    }
-    let proven: BTreeSet<String> = classic
-        .routes
-        .routes
-        .iter()
-        .filter(|(_, owner)| owner.is_some())
-        .map(|(route, _)| route.clone())
-        .collect();
-    if proven.is_empty() {
-        return Err(format!(
-            "suite {suite_name:?} has no `spec` key, and no route in {} is proven to evaluate a spec",
-            classic.routes.entry
-        ));
-    }
-    Ok(vec![("every proven route".to_owned(), proven)])
-}
-
-/// Labelled sets of oracle routes, each of which must reach the reply minimum on its own.
+/// Labelled sets of oracle routes, each of which must reach the evidence minimums on its own.
 type RouteGroups = Vec<(String, BTreeSet<String>)>;
 
 /// The route groups whose replies count for a suite, recording the classic modules it covers.
@@ -2488,14 +2189,8 @@ fn suite_route_groups(
     let Some(classic) = specs.classic_scope.filter(|_| suite.spec.is_none()) else {
         return Ok(Some(Vec::new()));
     };
-    if specs.filtered_by_spec {
-        covered_classic.extend(classic.selected.iter().cloned());
-        return unscoped_classic_groups(&suite.name, classic).map(Some);
-    }
-    if no_targets && !classic.selected.is_empty() {
-        return unscoped_classic_union(&suite.name, classic).map(Some);
-    }
-    Ok(Some(Vec::new()))
+    covered_classic.extend(classic.selected.iter().cloned());
+    unscoped_classic_groups(&suite.name, !no_targets, classic).map(Some)
 }
 
 fn plan_suite_requirements<'a>(
@@ -2504,28 +2199,15 @@ fn plan_suite_requirements<'a>(
     aliases: &'a BTreeMap<&'a str, &'a str>,
     filtered_by_name: bool,
 ) -> Result<Vec<(&'a Suite, ParityRequirements<'a>)>, String> {
-    let mut all_aliases = BTreeMap::new();
-    for slug in specs.all_slugs {
-        all_aliases.insert(slug.as_str(), slug.as_str());
-        all_aliases.insert(strip_numeric_prefix(slug.as_str()), slug.as_str());
-    }
+    let all_aliases = slug_aliases(specs.all_slugs.iter().map(String::as_str));
     let mut covered = BTreeSet::new();
     let mut covered_classic = BTreeSet::new();
     let mut planned = Vec::with_capacity(suites.len());
     for suite in suites {
-        let targets: Vec<_> = specs
-            .selected
-            .iter()
-            .filter(|feature| {
-                suite
-                    .spec
-                    .as_deref()
-                    .is_none_or(|spec| aliases.get(spec) == Some(&feature.slug.as_str()))
-            })
-            .collect();
-        if let Some(spec) = suite.spec.as_deref()
-            && let Some(&full_slug) = all_aliases.get(spec)
-            && targets.is_empty()
+        let targets = suite_targets(suite, specs.selected, aliases);
+        if targets.is_empty()
+            && let Some(spec) = suite.spec.as_deref()
+            && let Some(full_slug) = all_aliases.get(spec)
         {
             if filtered_by_name {
                 return Err(format!(
@@ -2545,52 +2227,73 @@ fn plan_suite_requirements<'a>(
         else {
             continue;
         };
-        for feature in &targets {
-            covered.insert(feature.slug.as_str());
-        }
+        covered.extend(targets.iter().map(|feature| feature.slug.as_str()));
         let min_valid_replies = if targets.is_empty() {
             CLASSIC_MIN_REPLIES
         } else {
             targets
                 .iter()
-                .map(|feature| comparison_minimum(feature))
+                .map(|feature| comparison_minimum(feature, specs.inputs))
                 .sum()
         };
         planned.push((
             suite,
             ParityRequirements {
                 min_valid_replies,
+                min_distinct: CLASSIC_MIN_DISTINCT,
                 targets,
+                inputs: specs.inputs,
                 aliases,
                 route_groups,
+                unscoped: suite.spec.is_none(),
             },
         ));
     }
-    if (!filtered_by_name || specs.filtered_by_spec)
-        && let Some(uncovered) = specs
-            .selected
-            .iter()
-            .find(|feature| !covered.contains(feature.slug.as_str()))
-    {
-        return Err(format!(
-            "no selected parity suite covers feature {:?}",
-            uncovered.slug
-        ));
-    }
-    // With no suite selected at all, `run_parity` reports the empty selection instead.
-    if specs.filtered_by_spec
-        && !planned.is_empty()
-        && let Some(classic) = specs.classic_scope
-        && let Some(uncovered) = classic
-            .selected
-            .iter()
-            .find(|stem| !covered_classic.contains(*stem))
-    {
-        return Err(format!(
-            "no selected parity suite covers spec {uncovered:?}"
-        ));
+    if !filtered_by_name || specs.filtered_by_spec {
+        // With no suite selected at all, `run_parity` reports the empty selection instead.
+        let classic = specs.classic_scope.filter(|_| !planned.is_empty());
+        check_every_spec_covered(specs.selected, &covered, classic, &covered_classic)?;
     }
     Ok(planned)
+}
+
+/// The features a suite must cover: the one its `spec` key names, or else every selected one.
+fn suite_targets<'a>(
+    suite: &Suite,
+    selected: &'a [FeatureSpec],
+    aliases: &BTreeMap<&str, &str>,
+) -> Vec<&'a FeatureSpec> {
+    let named = |feature: &&FeatureSpec| {
+        let spec = suite.spec.as_deref();
+        spec.is_none_or(|spec| aliases.get(spec) == Some(&feature.slug.as_str()))
+    };
+    selected.iter().filter(named).collect()
+}
+
+/// Fails for the first selected feature or hand-written spec that no suite covers.
+fn check_every_spec_covered(
+    features: &[FeatureSpec],
+    covered: &BTreeSet<&str>,
+    classic: Option<ClassicScope<'_>>,
+    covered_classic: &BTreeSet<String>,
+) -> Result<(), String> {
+    let uncovered = features
+        .iter()
+        .find(|feature| !covered.contains(feature.slug.as_str()));
+    if let Some(feature) = uncovered {
+        return Err(format!(
+            "no selected parity suite covers feature {:?}",
+            feature.slug
+        ));
+    }
+    let uncovered = classic.and_then(|classic| {
+        let mut owed = classic.selected.iter();
+        owed.find(|stem| !covered_classic.contains(*stem) && !classic.support.contains(*stem))
+    });
+    match uncovered {
+        Some(stem) => Err(format!("no selected parity suite covers spec {stem:?}")),
+        None => Ok(()),
+    }
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -2637,21 +2340,32 @@ fn ci_run_url() -> Option<String> {
     ci_run_url_with(&env_non_empty)
 }
 
+/// The spec modules that `--spec` leaves out. A module with a problem of its own does not stop a
+/// run that skips it, and then none are named.
+fn specs_left_out(formal_dir: &Path, specs_root: &Path, specs: &[DiscoveredSpec]) -> Vec<String> {
+    let every = discover_specs(formal_dir, specs_root, None).unwrap_or_default();
+    every
+        .into_iter()
+        .map(|spec| spec.module_name)
+        .filter(|name| specs.iter().all(|spec| spec.module_name != *name))
+        .collect()
+}
+
 /// `lakefile` is the effective Lake configuration this run read, or the error reading it.
 fn run_lean_gates(
     repo_root: &Path,
-    spec_filter: Option<&str>,
-    config_path: Option<&Path>,
+    opts: &VerifyOptions,
     lakefile: &Result<toml::Table, String>,
-    path_env: &OsStr,
-    elan_home: Option<&Path>,
+    (path_env, elan_home): (&OsStr, Option<&Path>),
+    cache: &mut ProofCache,
     report: &mut VerifyReport,
 ) -> Option<LeanGateResult> {
+    let spec_filter = opts.spec_filter.as_deref();
     let formal_dir = repo_root.join("formal");
 
     // A configuration error is reported after spec discovery, as before, but a readable
     // configuration already names the oracle entry the forbidden-token scan exempts.
-    let oracle = lakefile
+    let mut oracle = lakefile
         .as_ref()
         .map_err(Clone::clone)
         .and_then(|lakefile| resolve_oracle_target(&formal_dir, lakefile));
@@ -2659,38 +2373,22 @@ fn run_lean_gates(
         |_| formal_dir.join("Main.lean"),
         |t| repo_root.join(&t.entry),
     );
-    if let Err(err) = scan_forbidden_tokens_with_main(&formal_dir, &main_path) {
-        report.forbidden_scan = GateStatus::Failed;
-        report.failure_excerpt = Some(format!("Forbidden Lean construct scan failed:\n{err}"));
-        return None;
-    }
-    report.forbidden_scan = GateStatus::Passed;
-
-    let preflight_specs = preflight_specs_dir(&formal_dir, lakefile.as_ref().ok());
-    let checked = match gherkin::compiler::verify_features(
-        repo_root,
-        &preflight_specs,
-        spec_filter,
-        config_path,
-    ) {
-        Ok(features) => features,
-        Err(err) => {
-            let cause = lakefile
-                .as_ref()
-                .ok()
-                .and_then(|lakefile| relocated_feature_layout(repo_root, lakefile, &oracle));
-            report.failure_excerpt = Some(match cause {
-                Some(cause) => format!("Spec discovery failed:\n{err}\n{cause}"),
-                None => format!("Spec discovery failed:\n{err}"),
-            });
-            return None;
-        }
+    let packages = match lakefile {
+        Ok(_) => lake_policy::packages(repo_root),
+        Err(err) => Err(err.clone()),
     };
-    let lakefile = match lakefile {
-        Ok(lakefile) => lakefile,
+    let packages_found = packages.as_deref().unwrap_or_default();
+    scan_sources(&formal_dir, &main_path, packages_found, report)?;
+    let checked = check_features(repo_root, opts, lakefile.as_ref().ok(), &oracle, report)?;
+    let configured = lakefile
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|lakefile| Ok((lakefile, packages?)));
+    let (lakefile, packages) = match configured {
+        Ok(configured) => configured,
         Err(err) => {
             report.lake_build = GateStatus::Failed;
-            report.failure_excerpt = Some(err.clone());
+            report.failure_excerpt = Some(err);
             return None;
         }
     };
@@ -2705,42 +2403,29 @@ fn run_lean_gates(
         }
     };
     report.specs_total = specs.len();
-
-    if let Err(err) = run_lake_build(
-        &formal_dir,
-        path_env,
-        elan_home,
-        &lake_build_targets(lakefile),
-    ) {
-        report.lake_build = GateStatus::Failed;
-        report.failure_excerpt = Some(format!("lake build --wfail failed:\n{err}"));
-        return None;
+    if spec_filter.is_some() {
+        report.not_run.specs = specs_left_out(&formal_dir, &specs_root, &specs);
     }
-    report.lake_build = GateStatus::Passed;
 
-    if let Err(err) = run_leanchecker_gate(&formal_dir, &specs, path_env, elan_home) {
-        report.kernel_check = GateStatus::Failed;
-        report.failure_excerpt = Some(format!("lake env leanchecker failed:\n{err}"));
-        return None;
-    }
-    report.kernel_check = GateStatus::Passed;
+    let entry = oracle.as_ref().ok().map(|target| target.module.clone());
+    let check = LeanCheck {
+        repo_root,
+        packages: &packages,
+        specs: &specs,
+        blocks: &checked.blocks,
+        features: &checked.features,
+        feature_modules: &checked.all_modules,
+        entry: entry.as_deref(),
+        entry_path: &main_path,
+        lakefile,
+        filtered: spec_filter.is_some(),
+    };
+    let tool_env = (path_env, elan_home);
+    let proofs = reuse_or_check_proofs(&check, opts, tool_env, &mut oracle, cache, report)?;
 
-    let axioms_map = run_axiom_audit(
-        &formal_dir,
-        &specs,
-        &checked.type_ranges,
-        path_env,
-        elan_home,
-        report,
-    )?;
-
-    if !checked.features.is_empty() {
-        if let Err(err) = verify_bdd_scenarios(&formal_dir, &oracle, &checked.features) {
-            report.bdd_scenarios = Some(GateStatus::Failed);
-            report.failure_excerpt = Some(format!("Built-oracle scenario audit failed:\n{err}"));
-            return None;
-        }
-        report.bdd_scenarios = Some(GateStatus::Passed);
+    replay_scenarios(&formal_dir, &oracle, &checked.features, report)?;
+    if let Err(err) = cache.keep(&check, opts, &proofs.0, &proofs.1) {
+        return save_proofs_failed(report, &err);
     }
 
     Some(finish_lean_gates(
@@ -2748,10 +2433,125 @@ fn run_lean_gates(
         &specs_root,
         checked,
         &specs,
-        &axioms_map,
+        proofs,
         oracle,
         report,
     ))
+}
+
+/// Scans the project and its dependencies for forbidden Lean, and records the result.
+fn scan_sources(
+    formal_dir: &Path,
+    main_path: &Path,
+    packages: &[lake_policy::LakePackage],
+    report: &mut VerifyReport,
+) -> Option<()> {
+    let scanned = scan_forbidden_tokens_with_main(formal_dir, main_path)
+        .and_then(|()| packages.iter().skip(1).try_for_each(scan_dependency));
+    if let Err(err) = scanned {
+        report.forbidden_scan = GateStatus::Failed;
+        report.failure_excerpt = Some(format!("Forbidden Lean construct scan failed:\n{err}"));
+        return None;
+    }
+    report.forbidden_scan = GateStatus::Passed;
+    Some(())
+}
+
+/// Reads the features and checks that their compiled files are current.
+fn check_features(
+    repo_root: &Path,
+    opts: &VerifyOptions,
+    lakefile: Option<&toml::Table>,
+    oracle: &Result<OracleTarget, String>,
+    report: &mut VerifyReport,
+) -> Option<gherkin::compiler::CheckedFeatures> {
+    let checked = gherkin::compiler::verify_features(
+        repo_root,
+        &preflight_specs_dir(&repo_root.join("formal"), lakefile),
+        opts.spec_filter.as_deref(),
+        opts.suites.config_path.as_deref(),
+    );
+    match checked {
+        Ok(checked) => {
+            report.openspec.clone_from(&checked.openspec);
+            Some(checked)
+        }
+        Err(err) => {
+            let cause =
+                lakefile.and_then(|lakefile| relocated_feature_layout(repo_root, lakefile, oracle));
+            report.failure_excerpt = Some(match cause {
+                Some(cause) => format!("Spec discovery failed:\n{err}\n{cause}"),
+                None => format!("Spec discovery failed:\n{err}"),
+            });
+            report.failure = Some(err);
+            None
+        }
+    }
+}
+
+/// Takes the results of the build, the kernel check and the audits from the proof cache, or runs
+/// these stages.
+fn reuse_or_check_proofs(
+    check: &LeanCheck<'_>,
+    opts: &VerifyOptions,
+    (path_env, elan_home): (&OsStr, Option<&Path>),
+    oracle: &mut Result<OracleTarget, String>,
+    cache: &mut ProofCache,
+    report: &mut VerifyReport,
+) -> Option<(SpecAxioms, LeanTools)> {
+    match cache.find(check, opts, (path_env, elan_home), oracle) {
+        Ok(Some(hit)) => {
+            report.lake_build = GateStatus::Passed;
+            report.kernel_check = GateStatus::Passed;
+            report.axiom_audit = GateStatus::Passed;
+            return Some((hit.axioms, hit.tools));
+        }
+        Ok(None) => {}
+        Err(err) => return save_proofs_failed(report, &err),
+    }
+    let sources = match source_check::run(check, path_env, elan_home) {
+        Ok(sources) => sources,
+        Err(err) => {
+            report.forbidden_scan = GateStatus::Failed;
+            report.failure_excerpt = Some(format!("Forbidden Lean construct scan failed:\n{err}"));
+            return None;
+        }
+    };
+    let binary = oracle.as_ref().ok().map(|target| target.binary.as_path());
+    let built = build_modules(check, binary, path_env, elan_home);
+    if let Err(err) = built {
+        report.lake_build = GateStatus::Failed;
+        report.model_values = model_values::read(check, &err, path_env, elan_home);
+        report.failure_excerpt = Some(format!("lake build --wfail failed:\n{err}"));
+        return None;
+    }
+    report.lake_build = GateStatus::Passed;
+    cache.built(check.packages, oracle);
+    run_proof_checks(check, &sources, path_env, elan_home, report)
+}
+
+fn build_modules(
+    check: &LeanCheck<'_>,
+    oracle: Option<&Path>,
+    path_env: &OsStr,
+    elan_home: Option<&Path>,
+) -> Result<(), String> {
+    let formal_dir = check.repo_root.join("formal");
+    let mut targets = lake_build_targets(check.lakefile);
+    // Every audited module is a target of its own, so none can be read from an older build.
+    for spec in check.specs {
+        push_unique_target(&mut targets, &format!("+{}", spec.module_name));
+        push_unique_target(&mut targets, &format!("+{}", spec.check_module()));
+    }
+    one_source_per_module(&formal_dir, check.lakefile)?;
+    let discarded = build_output::discard_unrecorded(&formal_dir, check.packages, oracle)?;
+    if discarded > 0 {
+        eprintln!(
+            "warning: {discarded} build outputs in formal/ differ from Lake's record of them. Something else changed them, so Lake builds them again."
+        );
+    }
+    run_lake_build(&formal_dir, path_env, elan_home, &targets)?;
+    oracle.map_or(Ok(()), build_output::check_linked)
 }
 
 /// The `Specs` directory the entrypoint preflight reads. A Lake configuration or `srcDir` error is
@@ -2774,7 +2574,8 @@ fn relocated_feature_layout(
         .into_iter()
         .flatten()
         .flatten()
-        .any(|entry| gherkin::feature_stem(&entry.path()).is_some());
+        .any(|entry| gherkin::feature_stem(&entry.path()).is_some())
+        || matches!(gherkin::openspec::configured(repo_root), Ok(Some(_)));
     if !has_features {
         return None;
     }
@@ -2792,40 +2593,116 @@ fn relocated_feature_layout(
     })
 }
 
-fn run_axiom_audit(
-    formal_dir: &Path,
-    specs: &[DiscoveredSpec],
-    type_ranges: &BTreeMap<String, (usize, usize)>,
+fn scan_dependency(package: &lake_policy::LakePackage) -> Result<(), String> {
+    // A dependency has no oracle entry, so no file gets its `partial` exemption.
+    scan_forbidden_tokens_with_main(&package.dir, Path::new(""))
+}
+
+struct LeanCheck<'a> {
+    repo_root: &'a Path,
+    packages: &'a [lake_policy::LakePackage],
+    specs: &'a [DiscoveredSpec],
+    blocks: &'a BTreeMap<String, gherkin::compiler::GeneratedBlocks>,
+    /// The selected features.
+    features: &'a [FeatureSpec],
+    /// The compiled features by the name of their file in `Specs`, in lowercase.
+    feature_modules: &'a BTreeSet<String>,
+    entry: Option<&'a str>,
+    /// The file of the oracle entry.
+    entry_path: &'a Path,
+    lakefile: &'a toml::Table,
+    /// Whether `--spec` limits the run.
+    filtered: bool,
+}
+
+/// Audits the built modules and replays them through the kernel. The audit runs first because it
+/// lists the modules to replay.
+fn run_proof_checks(
+    check: &LeanCheck<'_>,
+    sources: &source_check::CheckedSources,
     path_env: &OsStr,
     elan_home: Option<&Path>,
     report: &mut VerifyReport,
-) -> Option<AxiomAudit> {
-    let audit_script = build_combined_axiom_check_script(specs, type_ranges);
-    let axiom_out = match run_lake_lean_stdin(formal_dir, &audit_script, path_env, elan_home) {
-        Ok(out) => out,
+) -> Option<(SpecAxioms, LeanTools)> {
+    let audit_failed = |report: &mut VerifyReport, message: String| {
+        report.axiom_audit = GateStatus::Failed;
+        report.failure_excerpt = Some(message);
+    };
+    let audited = LeanTools::resolve(check.repo_root, check.packages, path_env, elan_home)
+        .and_then(|tools| {
+            tools.check_module_roots()?;
+            let output = tools.audit(check.specs, check.entry)?;
+            let records = parse_audit(&output, check.specs.len())?;
+            sources.cover(&records.modules)?;
+            sources.list_theorems(check.specs)?;
+            Ok((tools, records))
+        });
+    let (tools, records) = match audited {
+        Ok(audited) => audited,
         Err(err) => {
-            report.axiom_audit = GateStatus::Failed;
-            report.failure_excerpt = Some(format!("Lean axiom audit invocation failed:\n{err}"));
+            audit_failed(
+                report,
+                format!("Lean axiom audit invocation failed:\n{err}"),
+            );
             return None;
         }
     };
-    match verify_axiom_output(specs, &axiom_out) {
+    if let Err(err) = tools.check_kernel(&records.modules, check.filtered) {
+        report.kernel_check = GateStatus::Failed;
+        report.failure_excerpt = Some(format!("leanchecker failed:\n{err}"));
+        return None;
+    }
+    report.kernel_check = GateStatus::Passed;
+
+    let meaning = || check_meaning(&tools, check, sources, &records);
+    let result = match verify_audit(check.blocks, check.specs, &records) {
+        Ok(map) => meaning().map(|()| map),
+        Err(err) if err.starts_with("VACUOUS_THM:") => Err(with_other_errors(err, meaning())),
+        Err(err) => Err(err),
+    };
+    match result {
         Ok(map) => {
             report.axiom_audit = GateStatus::Passed;
-            Some(map)
+            let axioms = |module: &str| module_axioms(&map, module).into_iter().collect();
+            let specs = check.specs.iter();
+            let specs = specs.map(|spec| (spec.module_name.clone(), axioms(&spec.module_name)));
+            Some((specs.collect(), tools))
         }
         Err(err) => {
-            report.axiom_audit = GateStatus::Failed;
-            report.failure_excerpt = Some(format!("Axiom audit failed:\n{err}\n\n{axiom_out}"));
+            audit_failed(report, format!("Axiom audit failed:\n{err}"));
             None
         }
     }
+}
+
+/// The error about a statement that is empty by its form, with what the meaning check finds, so that
+/// one run reports all empty theorems.
+fn with_other_errors(err: String, meaning: Result<(), String>) -> String {
+    match meaning {
+        Ok(()) => err,
+        Err(others) if others.contains(&err) => others,
+        Err(others) => format!("{err}\n{others}"),
+    }
+}
+
+/// The meaning check loads the project's Lean extensions, so it runs in a process of its own after
+/// the main audit has refused what is forbidden, and its output can only fail the run.
+fn check_meaning(
+    tools: &LeanTools,
+    check: &LeanCheck<'_>,
+    sources: &source_check::CheckedSources,
+    records: &AuditRecords,
+) -> Result<(), String> {
+    let output = tools.check_meaning(check.specs, check.blocks, sources.input())?;
+    verify_meaning(check.blocks, check.specs, records, &output)
 }
 
 /// The Lake executable that answers oracle requests: its target name, the module file Lake
 /// compiles for it (relative to the project root) and the artifact Lake writes for it.
 pub(crate) struct OracleTarget {
     name: String,
+    /// The root module as Lean prints it.
+    module: String,
     entry: PathBuf,
     binary: PathBuf,
 }
@@ -2851,7 +2728,7 @@ fn config_text(
 /// The components of a Lake target or module name, decoding `«...»` escapes the way Lake reads
 /// names from its configuration. `lake translate-config` writes `«bluffproof-oracle»` for a
 /// name that is not a plain identifier. `None` when a component is empty or an escape is open.
-fn lake_name(raw: &str) -> Option<Vec<String>> {
+pub(crate) fn lake_name(raw: &str) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     let mut rest = raw;
     loop {
@@ -2901,49 +2778,58 @@ fn resolve_oracle_target(
     formal_dir: &Path,
     lakefile: &toml::Table,
 ) -> Result<OracleTarget, String> {
-    let exes = lakefile
-        .get("lean_exe")
-        .and_then(toml::Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let exe = ORACLE_TARGETS
-        .iter()
-        .find_map(|wanted| {
-            exes.iter()
-                .find(|exe| lake_name_is(exe.get("name").and_then(toml::Value::as_str), &[wanted]))
-        })
-        .ok_or(
-            "the Lake configuration declares no `bluffproof-oracle` or `spec-oracle` executable",
-        )?;
+    let exe = declared_oracle(lakefile).ok_or(
+        "the Lake configuration declares no `bluffproof-oracle` or `spec-oracle` executable",
+    )?;
     let package = toml::Value::Table(lakefile.clone());
     let raw_name = config_text(exe, "name", "", "the oracle executable")?;
-    let name_parts = lake_name(&raw_name)
-        .ok_or_else(|| format!("cannot resolve the oracle executable name `{raw_name}`"))?;
-    let name = name_parts.join(".");
+    let name = lake_name(&raw_name)
+        .ok_or_else(|| format!("cannot resolve the oracle executable name `{raw_name}`"))?
+        .join(".");
     let owner = format!("the `{name}` executable");
-    let root = config_text(exe, "root", &raw_name, &owner)?;
-    let mut entry = PathBuf::from("formal");
-    push_relative(
-        &mut entry,
-        &config_text(&package, "srcDir", ".", "the package")?,
-        &owner,
-    )?;
-    push_relative(
-        &mut entry,
-        &config_text(exe, "srcDir", ".", &owner)?,
-        &owner,
-    )?;
-    let parts = lake_name(&root)
-        .filter(|parts| {
-            parts
-                .iter()
-                .all(|part| part != "." && part != ".." && !part.contains(['/', '\\']))
-        })
-        .ok_or_else(|| format!("cannot resolve the root module `{root}` of {owner}"))?;
-    for part in &parts[..parts.len() - 1] {
-        entry.push(part);
+    let (module, entry) = oracle_entry(formal_dir, &package, exe, &raw_name, &owner)?;
+    let mut bin_dir = formal_dir.to_path_buf();
+    for (key, default) in [("buildDir", ".lake/build"), ("binDir", "bin")] {
+        let dir = config_text(&package, key, default, "the package")?;
+        push_relative(&mut bin_dir, &dir, &owner)?;
     }
-    entry.push(format!("{}.lean", parts[parts.len() - 1]));
+    let binary = executable_path(exe, &bin_dir, &owner)?;
+    refuse_shared_executable(lakefile, exe, &bin_dir, &binary, &name)?;
+    let mut binary = binary.into_os_string();
+    binary.push(env::consts::EXE_SUFFIX);
+    Ok(OracleTarget {
+        name,
+        module,
+        entry,
+        binary: PathBuf::from(binary),
+    })
+}
+
+/// The executable with the current name, or else the one with the name before the rename.
+fn declared_oracle(lakefile: &toml::Table) -> Option<&toml::Value> {
+    ORACLE_TARGETS.iter().find_map(|wanted| {
+        lake_targets(lakefile, "lean_exe")
+            .find(|exe| lake_name_is(exe.get("name").and_then(toml::Value::as_str), &[wanted]))
+    })
+}
+
+/// The root module of the oracle as Lean prints it, and its file relative to the project root.
+fn oracle_entry(
+    formal_dir: &Path,
+    package: &toml::Value,
+    exe: &toml::Value,
+    raw_name: &str,
+    owner: &str,
+) -> Result<(String, PathBuf), String> {
+    let root = config_text(exe, "root", raw_name, owner)?;
+    let base = source_dir(Path::new("formal"), package, owner)?;
+    let mut entry = source_dir(&base, exe, owner)?;
+    let in_a_file_name = |part: &String| part != "." && part != ".." && !part.contains(['/', '\\']);
+    let parts = lake_name(&root)
+        .filter(|parts| parts.iter().all(in_a_file_name))
+        .ok_or_else(|| format!("cannot resolve the root module `{root}` of {owner}"))?;
+    entry.extend(&parts);
+    entry.as_mut_os_string().push(".lean");
     let on_disk = formal_dir.join(entry.strip_prefix("formal").unwrap_or(&entry));
     if !on_disk.is_file() {
         return Err(format!(
@@ -2951,49 +2837,48 @@ fn resolve_oracle_target(
             entry.display()
         ));
     }
-    let mut binary = formal_dir.to_path_buf();
-    push_relative(
-        &mut binary,
-        &config_text(&package, "buildDir", ".lake/build", "the package")?,
-        &owner,
-    )?;
-    push_relative(
-        &mut binary,
-        &config_text(&package, "binDir", "bin", "the package")?,
-        &owner,
-    )?;
-    let exe_name = config_text(exe, "exeName", &name_parts.join("-"), &owner)?;
-    let artifact = |raw: &str, owner: &str| {
-        let mut path = binary.clone();
-        push_relative(&mut path, raw, owner)?;
-        Ok::<_, String>(path)
-    };
-    let exe_path = artifact(&exe_name, &owner)?;
-    // Lake writes both executables to the same path, so the artifact could be the other target.
-    // `./x` and `x` name the same file, so the artifact paths are compared, not the raw names.
-    // Names that differ only in case name the same file on a case-insensitive filesystem, the
-    // macOS and Windows default, so they collide on every host.
+    let segments: Vec<String> = parts
+        .iter()
+        .map(|part| canonical_lean_ident_segment(part))
+        .collect();
+    Ok((segments.join("."), entry))
+}
+
+/// Where Lake writes an executable, without the suffix of the platform. The file is named by
+/// `exeName`, or else by the parts of the target name with `-` between them.
+fn executable_path(exe: &toml::Value, bin_dir: &Path, owner: &str) -> Result<PathBuf, String> {
+    let raw = config_text(exe, "name", "", owner)?;
+    let default = lake_name(&raw).map_or_else(|| raw.clone(), |parts| parts.join("-"));
+    let file = config_text(exe, "exeName", &default, owner)?;
+    let mut path = bin_dir.to_path_buf();
+    push_relative(&mut path, &file, owner)?;
+    Ok(path)
+}
+
+/// Lake writes two executables with one `exeName` to the same path, so the artifact could be the
+/// other target. The paths are compared, because `./x` and `x` name the same file. Names that
+/// differ only in case name the same file on a case-insensitive file system, the default on macOS
+/// and Windows, so they collide on every host.
+fn refuse_shared_executable(
+    lakefile: &toml::Table,
+    oracle: &toml::Value,
+    bin_dir: &Path,
+    binary: &Path,
+    name: &str,
+) -> Result<(), String> {
     let folded = |path: &Path| path.to_string_lossy().to_lowercase();
-    let exe_key = folded(&exe_path);
-    for other in exes.iter().filter(|other| !std::ptr::eq(*other, exe)) {
-        let other_raw = config_text(other, "name", "", "a Lake executable")?;
-        let other_default =
-            lake_name(&other_raw).map_or_else(|| other_raw.clone(), |p| p.join("-"));
-        let other_exe = config_text(other, "exeName", &other_default, "a Lake executable")?;
-        if folded(&artifact(&other_exe, "a Lake executable `exeName`")?) == exe_key {
+    for other in lake_targets(lakefile, "lean_exe").filter(|exe| !std::ptr::eq(*exe, oracle)) {
+        let path = executable_path(other, bin_dir, "a Lake executable `exeName`")?;
+        if folded(&path) == folded(binary) {
+            let other = config_text(other, "name", "", "a Lake executable")?;
+            let other = lake_name(&other).map_or(other, |parts| parts.join("."));
+            let shared = binary.strip_prefix(bin_dir).unwrap_or(binary).display();
             return Err(format!(
-                "the `{name}` and `{}` executables share the executable name `{exe_name}`, so parity cannot tell which one Lake wrote to `{exe_name}`. Give each a distinct `exeName`.",
-                lake_name(&other_raw).map_or(other_raw.clone(), |p| p.join("."))
+                "the `{name}` and `{other}` executables share the executable name `{shared}`, so parity cannot tell which one Lake wrote to `{shared}`. Give each a distinct `exeName`."
             ));
         }
     }
-    let mut binary = exe_path.into_os_string();
-    binary.push(env::consts::EXE_SUFFIX);
-    Ok(OracleTarget {
-        name,
-        entry,
-        binary: PathBuf::from(binary),
-    })
+    Ok(())
 }
 
 /// The `Specs` directory Lake builds: inside the package `srcDir` and the `srcDir` of the library
@@ -3001,19 +2886,9 @@ fn resolve_oracle_target(
 /// proofs audited must be the ones Lake compiles.
 fn specs_source_dir(formal_dir: &Path, lakefile: &toml::Table) -> Result<PathBuf, String> {
     let package = toml::Value::Table(lakefile.clone());
-    let mut base = formal_dir.to_path_buf();
-    push_relative(
-        &mut base,
-        &config_text(&package, "srcDir", ".", "the package")?,
-        "the package",
-    )?;
+    let base = source_dir(formal_dir, &package, "the package")?;
     let mut dirs = BTreeSet::new();
-    for lib in lakefile
-        .get("lean_lib")
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for lib in lake_targets(lakefile, "lean_lib") {
         let raw_name = lib.get("name").and_then(toml::Value::as_str);
         let name = raw_name.unwrap_or_default();
         let patterns: Vec<Vec<String>> = ["roots", "globs"]
@@ -3035,9 +2910,7 @@ fn specs_source_dir(formal_dir: &Path, lakefile: &toml::Table) -> Result<PathBuf
         };
         if names_children || names_aggregate {
             let owner = format!("the `{name}` library");
-            let mut dir = base.clone();
-            push_relative(&mut dir, &config_text(lib, "srcDir", ".", &owner)?, &owner)?;
-            let specs = dir.join("Specs");
+            let specs = source_dir(&base, lib, &owner)?.join("Specs");
             if names_children || specs.is_dir() {
                 dirs.insert(specs);
             }
@@ -3084,12 +2957,11 @@ fn finish_lean_gates(
     specs_root: &Path,
     checked: gherkin::compiler::CheckedFeatures,
     specs: &[DiscoveredSpec],
-    axioms_map: &AxiomAudit,
+    (mut axioms, tools): (SpecAxioms, LeanTools),
     oracle: Result<OracleTarget, String>,
     report: &mut VerifyReport,
 ) -> LeanGateResult {
     for spec in specs {
-        let union = module_axioms(axioms_map, &spec.module_name);
         report.theorems_verified += spec.theorems.len();
         report.examples_verified += spec.example_count;
         report.specs_passed += 1;
@@ -3098,8 +2970,9 @@ fn finish_lean_gates(
             rel_path: spec.rel_path.clone(),
             theorem_count: spec.theorems.len(),
             example_count: spec.example_count,
-            axioms: union.into_iter().collect(),
+            axioms: axioms.remove(&spec.module_name).unwrap_or_default(),
             passed: true,
+            comparisons: 0,
         });
     }
 
@@ -3123,124 +2996,30 @@ fn finish_lean_gates(
         selected_classic_stems,
         all_classic_stems,
         route_stems,
+        support_stems: gherkin::compiler::support_module_stems(specs_root),
         oracle,
+        tools,
+        cache: None,
     }
 }
 
-fn render_verify(report: &VerifyReport, opts: &VerifyOptions) -> String {
-    match opts.format {
-        OutputFormat::Human => render_human(report),
-        OutputFormat::Json => verify_json(report),
-        OutputFormat::Markdown | OutputFormat::PrComment => {
-            render_pr_comment(report, &opts.comment_marker)
-        }
-    }
-}
-
-fn verify_json(report: &VerifyReport) -> String {
-    serde_json::to_string_pretty(report).expect("verification report fields serialize to JSON")
-}
-
-fn write_verify_outputs(
-    report: &VerifyReport,
-    opts: &VerifyOptions,
-    code: i32,
-    rendered: &str,
-    append_github: bool,
-) -> Result<(), String> {
-    let mut errors = Vec::new();
-    for (kind, path) in opts.report_outputs() {
-        let result = match kind {
-            ReportOutput::Main => agents::write_atomic(path, rendered.as_bytes()),
-            ReportOutput::Json => agents::write_atomic(path, verify_json(report).as_bytes()),
-            ReportOutput::GitHub if append_github => create_dir_all_for(path).and_then(|()| {
-                let contents = render_github_output(report, code, opts.output_path.as_deref());
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .and_then(|mut file| file.write_all(contents.as_bytes()))
-                    .map_err(|err| format!("failed appending to {}: {err}", path.display()))
-            }),
-            ReportOutput::GitHub => continue,
-        };
-        if let Err(err) = result {
-            errors.push(err);
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("\n"))
-    }
-}
-
-fn github_output_length(path: Option<&Path>) -> Result<Option<u64>, String> {
-    let Some(path) = path else { return Ok(None) };
-    match fs::metadata(path) {
-        Ok(metadata) => Ok(Some(metadata.len())),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("reading {}: {err}", path.display())),
-    }
-}
-
-fn restore_github_output(path: Option<&Path>, length: Option<u64>) -> Result<(), String> {
-    let Some(path) = path else { return Ok(()) };
-    let restored = if let Some(length) = length {
-        OpenOptions::new()
-            .write(true)
-            .open(path)
-            .and_then(|file| file.set_len(length))
-    } else {
-        match fs::remove_file(path) {
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
-    };
-    restored.map_err(|err| format!("restoring {}: {err}", path.display()))
-}
-
-fn finalize_verify(
+/// Replays the scenarios of the compiled features, if any, and records the result.
+fn replay_scenarios(
+    formal_dir: &Path,
+    oracle: &Result<OracleTarget, String>,
+    features: &[FeatureSpec],
     report: &mut VerifyReport,
-    opts: &VerifyOptions,
-    mut code: i32,
-    persist: impl FnOnce() -> Result<(), String>,
-) -> i32 {
-    let mut rendered = render_verify(report, opts);
-    let output_path = opts.github_output_path.as_deref();
-    let original_length = github_output_length(output_path);
-    let write = original_length
-        .as_ref()
-        .map_err(Clone::clone)
-        .and_then(|_| write_verify_outputs(report, opts, code, &rendered, true));
-    let failure = match write {
-        Err(err) => Some(("Output", err)),
-        Ok(()) if code == 0 => persist().err().map(|err| ("Stamp", err)),
-        Ok(()) => None,
-    };
-    if let Some((stage, err)) = failure {
-        report.passed = false;
-        report.preflight_failure = Some(stage);
-        report.failure_excerpt = Some(err);
-        code = 1;
-        rendered = render_verify(report, opts);
-        let append_github =
-            original_length.is_ok_and(|length| match restore_github_output(output_path, length) {
-                Ok(()) => true,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    false
-                }
-            });
-        if let Err(err) = write_verify_outputs(report, opts, code, &rendered, append_github) {
-            eprintln!("error: {err}");
-        }
+) -> Option<()> {
+    if features.is_empty() {
+        return Some(());
     }
-    print!("{rendered}");
-    if !rendered.ends_with('\n') {
-        println!();
+    if let Err(err) = verify_bdd_scenarios(formal_dir, oracle, features) {
+        report.bdd_scenarios = Some(GateStatus::Failed);
+        report.failure_excerpt = Some(format!("Built-oracle scenario audit failed:\n{err}"));
+        return None;
     }
-    code
+    report.bdd_scenarios = Some(GateStatus::Passed);
+    Some(())
 }
 
 fn verify_bdd_scenarios(
@@ -3262,35 +3041,28 @@ fn verify_bdd_scenarios(
         let slug = feature.slug.as_str();
         let alias = strip_numeric_prefix(slug);
         for route in [slug].into_iter().chain((alias != slug).then_some(alias)) {
-            for scenario in &feature.scenarios {
-                let context = || {
-                    format!(
-                        "spec {slug:?}, route {route:?}, scenario {:?}",
-                        scenario.title
-                    )
-                };
-                let actual = query_built_oracle(
-                    formal_dir,
-                    binary,
-                    temp.path(),
-                    &json!({"spec": route, "input": scenario.input}),
-                )
-                .map_err(|err| format!("{}: {err}", context()))?;
+            let probe = json!({"__bluffproof_probe__": null});
+            let requests: Vec<String> = feature
+                .scenarios
+                .iter()
+                .map(|scenario| json!(scenario.input).to_string())
+                .chain([probe.to_string()])
+                .map(|input| oracle_request(route, &input))
+                .collect();
+            let mut replies =
+                query_oracle(formal_dir, binary, temp.path(), &requests, SCENARIO_TIMEOUT)
+                    .map_err(|err| format!("spec {slug:?}, route {route:?}: {err}"))?
+                    .into_iter();
+            for (scenario, actual) in feature.scenarios.iter().zip(&mut replies) {
                 if actual.as_object() != Some(&scenario.output) {
                     return Err(format!(
-                        "{}: expected {}, got {actual}",
-                        context(),
+                        "spec {slug:?}, route {route:?}, scenario {:?}: expected {}, got {actual}",
+                        scenario.title,
                         json!(scenario.output)
                     ));
                 }
             }
-            let actual = query_built_oracle(
-                formal_dir,
-                binary,
-                temp.path(),
-                &json!({"spec": route, "input": {"__bluffproof_probe__": null}}),
-            )
-            .map_err(|err| format!("spec {slug:?}, route {route:?}, invalid-wire probe: {err}"))?;
+            let actual = replies.next().unwrap_or_default();
             if !is_wire_error(&actual) {
                 return Err(format!(
                     "spec {slug:?}, route {route:?}, invalid-wire probe: expected a string error, got {actual}"
@@ -3301,56 +3073,99 @@ fn verify_bdd_scenarios(
     Ok(())
 }
 
-fn query_built_oracle(
-    formal_dir: &Path,
+/// One request line for the oracle. The oracle rejects a literal U+FFFD, because Lean puts one
+/// in place of each invalid UTF-8 sequence, so a genuine one travels as an escape.
+fn oracle_request(route: &str, input_json: &str) -> String {
+    format!("{{\"spec\":{},\"input\":{input_json}}}", json!(route)).replace('\u{FFFD}', "\\ufffd")
+}
+
+/// Asks one oracle process every request and returns one reply per request, in order. The
+/// process gets `base` plus a little per request before it is killed.
+fn query_oracle(
+    cwd: &Path,
     binary: &Path,
     temp: &Path,
-    request: &Value,
-) -> Result<Value, String> {
-    let run = || -> std::io::Result<String> {
-        // Regular files give the oracle EOF and prevent pipe backpressure during a probe.
+    requests: &[String],
+    base: Duration,
+) -> Result<Vec<Value>, String> {
+    let count = u32::try_from(requests.len()).unwrap_or(u32::MAX);
+    let timeout = base.saturating_add(TIMEOUT_PER_REQUEST.saturating_mul(count));
+    // Regular files give the oracle EOF and prevent pipe backpressure during a batch.
+    let output_path = temp.join("stdout");
+    let stderr_path = temp.join("stderr");
+    let run = || -> std::io::Result<Result<(), String>> {
         let input_path = temp.join("stdin");
-        let output_path = temp.join("stdout");
-        let stderr_path = temp.join("stderr");
-        fs::write(&input_path, format!("{request}\n"))?;
+        let mut input = requests.join("\n");
+        input.push('\n');
+        fs::write(&input_path, input)?;
         let mut child = Command::new(binary)
-            .current_dir(formal_dir)
+            .current_dir(cwd)
+            .env_remove("__BLUFFPROOF_REAL_ORACLE")
+            .env_remove("__BLUFFPROOF_ORACLE_REPLIES")
             .stdin(fs::File::open(input_path)?)
             .stdout(fs::File::create(&output_path)?)
             .stderr(fs::File::create(&stderr_path)?)
             .spawn()?;
-        let deadline = Instant::now() + SCENARIO_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
             match child.try_wait() {
-                Ok(Some(status)) if status.success() => return fs::read_to_string(output_path),
+                Ok(Some(status)) if status.success() => return Ok(Ok(())),
                 Ok(Some(status)) => {
-                    let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
-                    return Err(std::io::Error::other(format!(
+                    let stderr = fs::read(&stderr_path).unwrap_or_default();
+                    return Ok(Err(format!(
                         "oracle exited with {status}: {}",
-                        stderr.trim()
+                        String::from_utf8_lossy(&stderr).trim()
                     )));
                 }
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
                 result => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(result.err().unwrap_or_else(|| {
-                        std::io::Error::new(
-                            ErrorKind::TimedOut,
-                            "oracle did not exit within 5 seconds",
-                        )
-                    }));
+                    return result.map(|_| {
+                        Err(format!(
+                            "oracle did not exit within {} seconds",
+                            timeout.as_secs()
+                        ))
+                    });
                 }
             }
         }
     };
-    let reply = run().map_err(|err| err.to_string())?;
-    let mut lines = reply.lines();
-    let line = lines.next().ok_or("oracle returned no reply")?;
-    if lines.next().is_some() {
-        return Err("oracle returned more than one reply".into());
+    let outcome = run().map_err(|err| err.to_string())?;
+    let output = fs::read(&output_path).map_err(|err| err.to_string())?;
+    let mut lines: Vec<&[u8]> = output.split(|&byte| byte == b'\n').collect();
+    // What follows the last newline is empty, or a reply the oracle did not finish.
+    lines.pop();
+    if let Err(err) = outcome {
+        return Err(match requests.get(lines.len()) {
+            Some(request) => format!("{err}; first request without a reply: {}", shown(request)),
+            None => err,
+        });
     }
-    serde_json::from_str(line).map_err(|err| format!("invalid JSON reply: {err}"))
+    if lines.len() != requests.len() {
+        return Err(format!(
+            "oracle returned {} replies to {} requests",
+            lines.len(),
+            requests.len()
+        ));
+    }
+    lines
+        .into_iter()
+        .zip(requests)
+        .map(|(line, request)| {
+            serde_json::from_slice(line)
+                .map_err(|err| format!("invalid JSON reply to {}: {err}", shown(request)))
+        })
+        .collect()
+}
+
+/// `text`, cut to a length that fits in an error message.
+fn shown(text: &str) -> String {
+    const MAX_CHARS: usize = 400;
+    match text.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}... ({} bytes)", &text[..end], text.len()),
+        None => text.to_owned(),
+    }
 }
 
 fn push_unique_target(targets: &mut Vec<String>, target: &str) {
@@ -3359,66 +3174,46 @@ fn push_unique_target(targets: &mut Vec<String>, target: &str) {
     }
 }
 
-fn load_effective_lake_toml(
-    formal_dir: &Path,
-    path_env: &OsStr,
-    elan_home: Option<&Path>,
-) -> Result<toml::Table, String> {
-    const CONTEXT: &str = "cannot read the effective Lake configuration in formal/ (Lake reads lakefile.lean before lakefile.toml)";
-    let parse = |path: &Path, label: &str| {
-        let source =
-            fs::read_to_string(path).map_err(|err| format!("{CONTEXT}: reading {label}: {err}"))?;
-        source
-            .parse::<toml::Table>()
-            .map_err(|err| format!("{CONTEXT}: invalid {label}: {err}"))
-    };
-    if !formal_dir.join("lakefile.lean").is_file() {
-        return parse(&formal_dir.join("lakefile.toml"), "formal/lakefile.toml");
+/// Two targets that find one module in different files make Lake pick one of them, which need not
+/// be the file the source checks read.
+fn one_source_per_module(formal_dir: &Path, lakefile: &toml::Table) -> Result<(), String> {
+    let package = toml::Value::Table(lakefile.clone());
+    let base = source_dir(formal_dir, &package, "the package")?;
+    let mut sources: BTreeMap<Vec<String>, PathBuf> = BTreeMap::new();
+    for (kind, target) in all_lake_targets(lakefile) {
+        let raw = config_text(target, "name", "", "a Lake target")?;
+        let owner = format!("the `{raw}` target");
+        let dir = source_dir(&base, target, &owner)?;
+        let modules = if kind == "lean_lib" {
+            LibraryModules::of(target, &raw)
+        } else {
+            let root = config_text(target, "root", &raw, &owner)?;
+            LibraryModules::of(&toml::Value::Table(toml::Table::new()), &root)
+        };
+        let modules = modules.ok_or_else(|| format!("cannot resolve the modules of {owner}"))?;
+        for module in modules.under(&dir)? {
+            let shown = module.join(".");
+            if let Some(other) = sources.insert(module, dir.clone())
+                && other != dir
+            {
+                return Err(format!(
+                    "module `{shown}` has a source file in both {} and {}. Rename one.",
+                    other.display(),
+                    dir.display()
+                ));
+            }
+        }
     }
-    // A directory this run creates, so cleanup never removes a file someone else owns.
-    let temp_dir =
-        TempDirGuard::new("bluffproof-lake").map_err(|err| format!("{CONTEXT}: {err}"))?;
-    let temp = temp_dir.path().join("lakefile.toml");
-    let mut cmd = Command::new("lake");
-    cmd.args(["translate-config", "toml"])
-        .arg(&temp)
-        .current_dir(formal_dir)
-        .env("PATH", path_env);
-    if let Some(eh) = elan_home {
-        cmd.env("ELAN_HOME", eh);
-    }
-    let out = cmd
-        .output()
-        .map_err(|err| format!("{CONTEXT}: failed executing `lake translate-config`: {err}"))?;
-    if !out.status.success() {
-        let lake_says = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        return Err(format!(
-            "{CONTEXT}: `lake translate-config toml` failed ({}):\n{}",
-            out.status,
-            lake_says.trim_end()
-        ));
-    }
-    parse(&temp, "the translated formal/lakefile.lean")
+    Ok(())
 }
 
 /// Every target the run builds: the package defaults and each declared library and executable,
 /// so a broken non-default target or a stale oracle artifact cannot pass.
 fn lake_build_targets(lakefile: &toml::Table) -> Vec<String> {
     let mut targets = vec![String::from("@")];
-    for kind in ["lean_lib", "lean_exe"] {
-        for target in lakefile
-            .get(kind)
-            .and_then(toml::Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if let Some(name) = target.get("name").and_then(toml::Value::as_str) {
-                push_unique_target(&mut targets, &lake_target_arg(name));
-            }
+    for (_, target) in all_lake_targets(lakefile) {
+        if let Some(name) = target.get("name").and_then(toml::Value::as_str) {
+            push_unique_target(&mut targets, &lake_target_arg(name));
         }
     }
     targets
@@ -3448,139 +3243,6 @@ fn lake_target_arg(raw: &str) -> String {
         .join(".")
 }
 
-fn run_lake_build(
-    formal_dir: &Path,
-    path_env: &OsStr,
-    elan_home: Option<&Path>,
-    targets: &[String],
-) -> Result<(), String> {
-    let mut cmd = Command::new("lake");
-    cmd.arg("build")
-        .arg("--wfail")
-        .args(targets)
-        .current_dir(formal_dir)
-        .env("PATH", path_env);
-    if let Some(eh) = elan_home {
-        cmd.env("ELAN_HOME", eh);
-    }
-    let output = cmd
-        .output()
-        .map_err(|err| format!("failed executing `lake build --wfail`: {err}"))?;
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if !output.status.success() {
-        return Err(combined);
-    }
-    Ok(())
-}
-
-fn run_leanchecker_gate(
-    formal_dir: &Path,
-    specs: &[DiscoveredSpec],
-    path_env: &OsStr,
-    elan_home: Option<&Path>,
-) -> Result<(), String> {
-    if specs.is_empty() {
-        return Ok(());
-    }
-    let next_idx = AtomicUsize::new(0);
-    let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let worker_count = specs.len().min(8);
-
-    thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
-                loop {
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some(spec) = specs.get(idx) else {
-                        break;
-                    };
-                    let mut cmd = Command::new("lake");
-                    cmd.args(["env", "leanchecker", &spec.module_name])
-                        .current_dir(formal_dir)
-                        .env("PATH", path_env);
-                    if let Some(eh) = elan_home {
-                        cmd.env("ELAN_HOME", eh);
-                    }
-                    match cmd.output() {
-                        Ok(out) if out.status.success() => {}
-                        Ok(out) => {
-                            let combined = format!(
-                                "{}{}",
-                                String::from_utf8_lossy(&out.stdout),
-                                String::from_utf8_lossy(&out.stderr)
-                            );
-                            failures
-                                .lock()
-                                .expect("leanchecker worker lock poisoned")
-                                .push(format!("{}:\n{}", spec.module_name, combined.trim()));
-                        }
-                        Err(err) => {
-                            failures
-                                .lock()
-                                .expect("leanchecker worker lock poisoned")
-                                .push(format!(
-                                    "{}: failed executing leanchecker: {err}",
-                                    spec.module_name
-                                ));
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    let collected = failures
-        .into_inner()
-        .expect("leanchecker worker lock poisoned");
-    if collected.is_empty() {
-        Ok(())
-    } else {
-        Err(collected.join("\n\n"))
-    }
-}
-
-fn run_lake_lean_stdin(
-    formal_dir: &Path,
-    script: &str,
-    path_env: &OsStr,
-    elan_home: Option<&Path>,
-) -> Result<String, String> {
-    let mut cmd = Command::new("lake");
-    cmd.args(["env", "lean", "--stdin"])
-        .current_dir(formal_dir)
-        .env("PATH", path_env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(eh) = elan_home {
-        cmd.env("ELAN_HOME", eh);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("failed spawning `lake env lean --stdin`: {err}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(script.as_bytes())
-            .map_err(|err| format!("failed piping check script to lean: {err}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|err| format!("failed waiting on lean axiom check: {err}"))?;
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    if !out.status.success() {
-        return Err(combined);
-    }
-    Ok(combined)
-}
-
 fn normalize_env_path(raw: &OsStr) -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
@@ -3595,541 +3257,13 @@ fn normalize_env_path(raw: &OsStr) -> Option<PathBuf> {
     Some(PathBuf::from(raw))
 }
 
-/// The oracle binary parity runs, and the variable that named it when it was not built here.
-#[derive(Clone, Debug)]
-struct ParityOracle {
-    path: PathBuf,
-    override_var: Option<&'static str>,
-}
-
-impl ParityOracle {
-    fn override_note(&self) -> Option<String> {
-        self.override_var.map(|var| {
-            format!(
-                "{var}={}, source not checked: Bluffproof did not build this binary and cannot tell which source built it",
-                self.path.display()
-            )
-        })
-    }
-}
-
-fn oracle_env_override(
-    bluffproof_bin: Option<&OsStr>,
-    legacy_bin: Option<&OsStr>,
-) -> Option<Result<ParityOracle, String>> {
-    for (env_name, candidate) in [
-        ("BLUFFPROOF_ORACLE_BIN", bluffproof_bin),
-        ("LEAN_ORACLE_BIN", legacy_bin),
-    ] {
-        if let Some(raw) = candidate
-            && let Some(path) = normalize_env_path(raw)
-        {
-            let abs = std::path::absolute(&path).unwrap_or(path);
-            if abs.is_file() {
-                return Some(Ok(ParityOracle {
-                    path: abs,
-                    override_var: Some(env_name),
-                }));
-            }
-            return Some(Err(format!("{env_name} does not exist: {}", abs.display())));
-        }
-    }
-    None
-}
-
-/// Records that parity replies came from an override binary, on stderr and in the report, since
-/// stdout may carry the JSON or Markdown report.
-fn mark_oracle_override(report: &mut VerifyReport, oracle: &ParityOracle) {
-    if let Some(mut note) = oracle.override_note() {
-        if report.oracle_override_unmatched {
-            note.push_str(
-                ". Its bytes differ from the oracle this run built, so the run is not recorded as complete verification",
-            );
-        }
-        eprintln!("warning: Oracle Parity used {note}");
-        report.oracle_override = Some(note);
-    }
-}
-
-fn escape_sh_single_quote(path: &Path) -> Vec<u8> {
-    let mut quoted = vec![b'\''];
-    for &byte in path.as_os_str().as_encoded_bytes() {
-        if byte == b'\'' {
-            quoted.extend_from_slice(br#"'"'"'"#);
-        } else {
-            quoted.push(byte);
-        }
-    }
-    quoted.push(b'\'');
-    quoted
-}
-
-fn comparison_minimum(feature: &FeatureSpec) -> usize {
-    gherkin::harness::generated_case_count(feature) + feature.scenarios.len()
-}
-
-struct ParityRequirements<'a> {
-    min_valid_replies: usize,
-    targets: Vec<&'a FeatureSpec>,
-    aliases: &'a BTreeMap<&'a str, &'a str>,
-    /// Labelled route sets that each need their own minimum of non-error replies.
-    route_groups: Vec<(String, BTreeSet<String>)>,
-}
-
-impl ParityRequirements<'_> {
-    fn normalize<'a>(&'a self, slug: &'a str) -> &'a str {
-        self.aliases.get(slug).copied().unwrap_or(slug)
-    }
-}
-
-struct ParityLogs {
-    requests: PathBuf,
-    replies: PathBuf,
-    report: PathBuf,
-}
-
-#[derive(Default)]
-struct OracleObservations {
-    counts: BTreeMap<String, usize>,
-    by_input: BTreeMap<(String, String), OracleAnswer>,
-}
-
-struct OracleAnswer {
-    reply: String,
-    remaining: usize,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Comparison {
-    spec: String,
-    input: Value,
-    actual: Value,
-}
-
-#[derive(Default)]
-struct VerifiedComparisons {
-    count: usize,
-    inputs: BTreeSet<String>,
-}
-
-fn canonical_json(value: &Value) -> String {
-    fn sorted(value: &Value) -> Value {
-        match value {
-            Value::Object(object) => {
-                let ordered: BTreeMap<_, _> = object.iter().collect();
-                Value::Object(
-                    ordered
-                        .into_iter()
-                        .map(|(key, val)| (key.clone(), sorted(val)))
-                        .collect(),
-                )
-            }
-            Value::Array(values) => Value::Array(values.iter().map(sorted).collect()),
-            other => other.clone(),
-        }
-    }
-    sorted(value).to_string()
-}
-
-impl ParityLogs {
-    fn new(root: &Path) -> Result<Self, String> {
-        let logs = Self {
-            requests: root.join("requests"),
-            replies: root.join("replies"),
-            report: root.join("comparisons.ndjson"),
-        };
-        for path in [&logs.requests, &logs.replies] {
-            fs::create_dir(path)
-                .map_err(|err| format!("failed creating {}: {err}", path.display()))?;
-        }
-        Ok(logs)
-    }
-
-    fn observe(&self, requirements: &ParityRequirements<'_>) -> Result<OracleObservations, String> {
-        let mut observed = OracleObservations::default();
-        for entry in fs::read_dir(&self.requests)
-            .map_err(|err| format!("reading oracle requests: {err}"))?
-            .filter_map(Result::ok)
-        {
-            let Ok(requests) = fs::read_to_string(entry.path()) else {
-                continue;
-            };
-            let Ok(replies) = fs::read_to_string(self.replies.join(entry.file_name())) else {
-                continue;
-            };
-            for (request, reply) in requests.lines().zip(replies.lines()) {
-                let (Ok(request), Ok(reply)) = (
-                    serde_json::from_str::<Value>(request),
-                    serde_json::from_str::<Value>(reply),
-                ) else {
-                    continue;
-                };
-                let (Some(slug), Some(input)) = (request["spec"].as_str(), request.get("input"))
-                else {
-                    continue;
-                };
-                if reply.is_null() || is_wire_error(&reply) {
-                    continue;
-                }
-                // Suites must exercise the canonical route. Aliases share comparison evidence.
-                *observed.counts.entry(slug.to_owned()).or_default() += 1;
-                if !requirements.targets.is_empty() {
-                    let slug = requirements.normalize(slug);
-                    let input = canonical_json(input);
-                    let reply = canonical_json(&reply);
-                    let answer = observed
-                        .by_input
-                        .entry((slug.to_owned(), input.clone()))
-                        .or_insert_with(|| OracleAnswer {
-                            reply: reply.clone(),
-                            remaining: 0,
-                        });
-                    if answer.reply != reply {
-                        return Err(format!(
-                            "oracle returned inconsistent replies for spec {slug:?}, input {input}"
-                        ));
-                    }
-                    answer.remaining += 1;
-                }
-            }
-        }
-        Ok(observed)
-    }
-
-    fn verify_comparisons(
-        &self,
-        requirements: &ParityRequirements<'_>,
-        observed: &mut OracleObservations,
-    ) -> Result<BTreeMap<String, VerifiedComparisons>, String> {
-        let rows = match fs::read_to_string(&self.report) {
-            Ok(rows) => rows,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(err) => return Err(format!("reading BLUFFPROOF_PARITY_REPORT: {err}")),
-        };
-        let mut verified = BTreeMap::<_, VerifiedComparisons>::new();
-        for (index, line) in rows.lines().enumerate() {
-            let row: Comparison = serde_json::from_str(line).map_err(|err| {
-                format!("invalid BLUFFPROOF_PARITY_REPORT line {}: {err}", index + 1)
-            })?;
-            let slug = requirements.normalize(&row.spec);
-            let input = canonical_json(&row.input);
-            let key = (slug.to_owned(), input);
-            let answer = observed.by_input.get_mut(&key).filter(|answer| answer.remaining > 0)
-                .ok_or_else(|| format!("BLUFFPROOF_PARITY_REPORT has no matching oracle reply for spec {slug:?}, input {}", key.1))?;
-            let actual = canonical_json(&row.actual);
-            if actual != answer.reply {
-                return Err(format!(
-                    "spec {slug:?} disagrees with the compiled oracle\ncounterexample input: {}\nexpected: {}\nactual: {actual}",
-                    key.1, answer.reply
-                ));
-            }
-            answer.remaining -= 1;
-            let evidence = verified.entry(key.0).or_default();
-            evidence.count += 1;
-            evidence.inputs.insert(key.1);
-        }
-        Ok(verified)
-    }
-}
-
-fn is_wire_error(reply: &Value) -> bool {
-    reply.as_object().is_some_and(|fields| {
-        fields.len() == 1 && fields.get("error").is_some_and(Value::is_string)
-    })
-}
-
-fn create_oracle_shim(
-    guard: &TempDirGuard,
-    oracle_bin: &Path,
-    logs: &ParityLogs,
-) -> Result<PathBuf, String> {
-    let shim_path = guard.path().join("bluffproof-oracle");
-    // The shell stays the oracle's parent and exits only after the reply copy is complete, so a
-    // suite that reads its output file once the oracle exits sees every reply. Signals reach the
-    // oracle through the traps, and a watchdog stops it when the shell itself is killed.
-    // Asynchronous commands ignore SIGINT in a shell without job control, so INT is forwarded
-    // as TERM. Request and reply logs share a name per process. A status above 128 is the shell's
-    // report of a death by signal, so the shim ends by that signal, or by the one it received
-    // when it forwarded INT as TERM, and a harness sees the signal, not exit code 128+N. A
-    // signal that cannot end the shell, and a status `kill -l` cannot name, exits with the code.
-    let oracle = escape_sh_single_quote(oracle_bin);
-    let replies = escape_sh_single_quote(&logs.replies);
-    let requests = escape_sh_single_quote(&logs.requests);
-    let script = [
-        br#"#!/bin/sh
-PATH="/usr/bin:/bin${PATH:+:$PATH}"
-export PATH
-reply_file=$(mktemp "#
-            .as_slice(),
-        &replies,
-        br"/oracle.XXXXXX) || exit 1
-request_file=",
-        &requests,
-        br#"/${reply_file##*/}
-in_fifo="${reply_file}.in"
-out_fifo="${reply_file}.out"
-mkfifo "$in_fifo" "$out_fifo" || exit 1
-exec 3<&0
-tee "$request_file" <&3 3<&- > "$in_fifo" &
-tee "$reply_file" 3<&- < "$out_fifo" &
-reply_copy=$!
-"#,
-        &oracle,
-        br#" "$@" 3<&- < "$in_fifo" > "$out_fifo" &
-oracle=$!
-exec 3<&-
-shim=$$
-(
-  while kill -0 "$shim" 2>/dev/null; do sleep 0.1 2>/dev/null || sleep 1; done
-  kill -KILL "$oracle" 2>/dev/null
-) </dev/null >/dev/null 2>&1 &
-watchdog=$!
-received=
-interrupted=
-trap 'received=HUP interrupted=1; kill -HUP "$oracle" 2>/dev/null' HUP
-trap 'received=INT interrupted=1; kill -TERM "$oracle" 2>/dev/null' INT
-trap 'received=TERM interrupted=1; kill -TERM "$oracle" 2>/dev/null' TERM
-status=
-while [ -z "$status" ]; do
-  interrupted=
-  wait "$oracle"
-  code=$?
-  [ -n "$interrupted" ] || status=$code
-done
-kill "$watchdog" 2>/dev/null
-wait "$reply_copy"
-if [ "$status" -gt 128 ] && sig=$(kill -l "$status" 2>/dev/null); then
-  [ -z "$received" ] || sig=$received
-  case $sig in
-    STOP|TSTP|TTIN|TTOU|CHLD|CLD|CONT|URG|WINCH|INFO) ;;
-    *)
-      trap - "$sig" 2>/dev/null
-      ulimit -c 0 2>/dev/null
-      kill -s "$sig" "$shim" 2>/dev/null
-      ;;
-  esac
-fi
-exit "$status"
-"#,
-    ]
-    .concat();
-    fs::write(&shim_path, script)
-        .map_err(|err| format!("failed writing {}: {err}", shim_path.display()))?;
-    #[cfg(unix)]
-    {
-        let mut perms = fs::metadata(&shim_path)
-            .map_err(|err| format!("failed stating {}: {err}", shim_path.display()))?
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&shim_path, perms)
-            .map_err(|err| format!("failed chmod {}: {err}", shim_path.display()))?;
-    }
-    Ok(shim_path)
-}
-
-fn run_suite_cmd(
-    suite: &Suite,
-    oracle_bin: &Path,
-    path_env: &OsStr,
-    elan_home: Option<&Path>,
-    requirements: &ParityRequirements<'_>,
-) -> SuiteReportEntry {
-    let start = Instant::now();
-    let result = (|| {
-        suite.check(path_env)?;
-        let shim_dir = TempDirGuard::new("bluffproof-oracle-shim")?;
-        let logs = ParityLogs::new(shim_dir.path())?;
-        let shim_bin = create_oracle_shim(&shim_dir, oracle_bin, &logs)?;
-        let mut cmd = Command::new(suite.program());
-        cmd.args(&suite.argv[1..])
-            .current_dir(&suite.cwd)
-            .envs(&suite.env)
-            .env_remove("__BLUFFPROOF_REAL_ORACLE")
-            .env_remove("__BLUFFPROOF_ORACLE_REPLIES")
-            .env("PATH", suite.path_env(path_env))
-            .env("BLUFFPROOF_ORACLE_BIN", &shim_bin)
-            .env("LEAN_ORACLE_BIN", &shim_bin)
-            .env("BLUFFPROOF_PARITY_REPORT", &logs.report);
-        if let Some(eh) = elan_home.filter(|_| !suite.env.contains_key("ELAN_HOME")) {
-            cmd.env("ELAN_HOME", eh);
-        }
-        if let Some(spec) = &suite.spec {
-            cmd.env("BLUFFPROOF_SPEC", spec);
-        }
-        let out = suite_process::output(cmd, suite.timeout)
-            .map_err(|err| format!("{}: {err}", suite.program().display()))?;
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if !out.status.success() {
-            return Err(combined);
-        }
-        check_parity_logs(&logs, requirements).map_err(|mut detail| {
-            if !combined.trim().is_empty() {
-                detail.push_str("\n\n");
-                detail.push_str(combined.trim_end());
-            }
-            detail
-        })
-    })();
-    let (evidence, detail) = match result {
-        Ok(evidence) => (Some(evidence), String::new()),
-        Err(err) => (None, err),
-    };
-    SuiteReportEntry {
-        language: suite.name.clone(),
-        command: suite.argv.join(" "),
-        passed: evidence.is_some(),
-        duration_ms: elapsed_ms(start),
-        detail,
-        oracle_replies: evidence.as_ref().map(|evidence| evidence.oracle_replies),
-        suite_reported_comparisons: evidence
-            .as_ref()
-            .and_then(|evidence| evidence.suite_reported_comparisons),
-        comparison_mode: evidence.map(|evidence| {
-            if evidence.suite_reported_comparisons.is_some() {
-                "suite_reported"
-            } else {
-                "suite_assertions"
-            }
-        }),
-    }
-}
-
-struct SuiteEvidence {
-    oracle_replies: usize,
-    suite_reported_comparisons: Option<usize>,
-}
-
-/// Checks each route group's minimum and returns the replies counted across all groups.
-fn check_route_groups(
-    observed: &OracleObservations,
-    requirements: &ParityRequirements<'_>,
-) -> Result<usize, String> {
-    let required = if requirements.targets.is_empty() {
-        requirements.min_valid_replies
-    } else {
-        CLASSIC_MIN_REPLIES
-    };
-    let mut counted = BTreeSet::new();
-    for (label, routes) in &requirements.route_groups {
-        let scoped: usize = observed
-            .counts
-            .iter()
-            .filter(|(route, _)| routes.contains(route.as_str()))
-            .map(|(route, &count)| {
-                counted.insert(route.as_str());
-                count
-            })
-            .sum();
-        if scoped == 0 && required > 0 {
-            return Err(format!(
-                "test runner exited 0 without any non-error reply for spec {label:?} from BLUFFPROOF_ORACLE_BIN"
-            ));
-        }
-        if scoped < required {
-            return Err(format!(
-                "spec {label:?} needs at least {required} non-error oracle replies, found {scoped}"
-            ));
-        }
-    }
-    Ok(observed
-        .counts
-        .iter()
-        .filter(|(route, _)| counted.contains(route.as_str()))
-        .map(|(_, &count)| count)
-        .sum())
-}
-
-fn check_parity_logs(
-    logs: &ParityLogs,
-    requirements: &ParityRequirements<'_>,
-) -> Result<SuiteEvidence, String> {
-    if !fs::read_dir(&logs.replies).is_ok_and(|mut entries| entries.next().is_some()) {
-        return Err("test runner exited 0 without invoking BLUFFPROOF_ORACLE_BIN; ordinary unit tests do not establish Oracle Parity".into());
-    }
-    let mut observed = logs.observe(requirements)?;
-    let total: usize = observed.counts.values().sum();
-    for feature in &requirements.targets {
-        let slug = &feature.slug;
-        let minimum = comparison_minimum(feature);
-        let count = observed.counts.get(slug).copied().unwrap_or_default();
-        if count < minimum {
-            return Err(format!(
-                "spec {slug:?} needs at least {minimum} non-error oracle replies, found {count}"
-            ));
-        }
-    }
-    let required = requirements.min_valid_replies;
-    if !requirements.route_groups.is_empty() {
-        let scoped_total = check_route_groups(&observed, requirements)?;
-        if requirements.targets.is_empty() {
-            return Ok(SuiteEvidence {
-                oracle_replies: scoped_total,
-                suite_reported_comparisons: None,
-            });
-        }
-    }
-    if total == 0 && required > 0 {
-        return Err("test runner exited 0 without any non-error reply from BLUFFPROOF_ORACLE_BIN; wire-rejection checks or idle oracle processes do not establish Oracle Parity".into());
-    }
-    if total < required {
-        return Err(format!(
-            "suite needs at least {required} non-error oracle replies, found {total}"
-        ));
-    }
-    if requirements.targets.is_empty() {
-        return Ok(SuiteEvidence {
-            oracle_replies: total,
-            suite_reported_comparisons: None,
-        });
-    }
-
-    let comparisons = logs.verify_comparisons(requirements, &mut observed)?;
-    let empty = VerifiedComparisons::default();
-    for feature in &requirements.targets {
-        let slug = &feature.slug;
-        let evidence = comparisons.get(slug).unwrap_or(&empty);
-        let minimum = comparison_minimum(feature);
-        if evidence.count < minimum {
-            return Err(format!(
-                "spec {slug:?} needs at least {minimum} suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found {}",
-                evidence.count
-            ));
-        }
-        for scenario in &feature.scenarios {
-            let input = canonical_json(&Value::Object(scenario.input.clone()));
-            if !evidence.inputs.contains(&input) {
-                return Err(format!(
-                    "spec {slug:?} is missing the implementation comparison for scenario {:?}",
-                    scenario.title
-                ));
-            }
-        }
-        let minimum = gherkin::harness::min_distinct_bdd_inputs(feature);
-        if evidence.inputs.len() < minimum {
-            return Err(format!(
-                "spec {slug:?} needs at least {minimum} distinct parity inputs, found {}",
-                evidence.inputs.len()
-            ));
-        }
-    }
-    Ok(SuiteEvidence {
-        oracle_replies: total,
-        suite_reported_comparisons: Some(comparisons.values().map(|evidence| evidence.count).sum()),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
     use super::*;
 
-    fn temp_test_dir(suffix: &str) -> PathBuf {
+    pub(super) fn temp_test_dir(suffix: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(
             "bluffproof-verify-test-{}-{suffix}",
             std::process::id()
@@ -4137,65 +3271,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("formal/.lake/build/bin")).expect("create test bin dir");
         dir
-    }
-
-    #[test]
-    fn late_stamp_failure_replaces_all_provisional_reports() {
-        for existing in [false, true] {
-            let project = tempfile::tempdir().expect("create report fixture");
-            let root = project.path();
-            let opts = VerifyOptions {
-                format: OutputFormat::Json,
-                output_path: Some(root.join("output.json")),
-                json_output_path: Some(root.join("report.json")),
-                github_output_path: Some(root.join("github.txt")),
-                comment_marker: String::new(),
-                spec_filter: None,
-                proof_only: false,
-                suites: SuiteOptions::default(),
-            };
-            let github = root.join("github.txt");
-            let prior = if existing {
-                "status=passed\nexit-code=0\n"
-            } else {
-                ""
-            };
-            if existing {
-                fs::write(&github, prior).expect("write previous GitHub output");
-            }
-            let mut report = VerifyReport {
-                passed: true,
-                ..VerifyReport::default()
-            };
-            let code = finalize_verify(&mut report, &opts, 0, || {
-                let provisional =
-                    fs::read_to_string(&github).expect("write provisional GitHub output");
-                assert!(provisional[prior.len()..].starts_with("status=passed\nexit-code=0\n"));
-                Err("could not persist fixture stamp".into())
-            });
-            assert_eq!(code, 1);
-            assert!(!report.passed);
-            assert_eq!(report.preflight_failure, Some("Stamp"));
-            for path in ["output.json", "report.json"] {
-                let body = fs::read(root.join(path)).expect("read final report");
-                let recorded: Value = serde_json::from_slice(&body).expect("parse final report");
-                assert_eq!(recorded["passed"], false);
-                assert_eq!(
-                    recorded["failureExcerpt"],
-                    "could not persist fixture stamp"
-                );
-            }
-            let written = fs::read_to_string(github).expect("read final GitHub output");
-            assert!(written.starts_with(prior));
-            assert!(
-                written[prior.len()..]
-                    .starts_with("status=failed\nexit-code=1\nfailed-stage=Stamp\n")
-            );
-            assert_eq!(
-                written.matches("status=passed").count(),
-                usize::from(existing)
-            );
-        }
     }
 
     #[test]
@@ -4300,6 +3375,7 @@ command = ["broken"]
         let all_slugs = vec!["01-a".into(), "02-b".into()];
         let specs = ParityFeatures {
             selected: &features,
+            inputs: ParityFeatures::slice(&[]).inputs,
             all_slugs: &all_slugs,
             filtered_by_spec: false,
             classic_scope: None,
@@ -4324,6 +3400,7 @@ command = ["broken"]
             &[second_suite],
             ParityFeatures {
                 selected: selected_only_first,
+                inputs: ParityFeatures::slice(&[]).inputs,
                 all_slugs: &all_slugs,
                 filtered_by_spec: true,
                 classic_scope: None,
@@ -4344,6 +3421,7 @@ command = ["broken"]
             &[classic_suite],
             ParityFeatures {
                 selected: selected_only_first,
+                inputs: ParityFeatures::slice(&[]).inputs,
                 all_slugs: &all_slugs,
                 filtered_by_spec: true,
                 classic_scope: None,
@@ -4375,6 +3453,7 @@ command = ["broken"]
         let missing = root.join("missing");
         let built = Ok(OracleTarget {
             name: "bluffproof-oracle".into(),
+            module: "Main".into(),
             entry: PathBuf::from("formal/Main.lean"),
             binary: bin_new.clone(),
         });
@@ -4406,6 +3485,23 @@ command = ["broken"]
         assert!(chosen(None, None).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directories_of_a_killed_run_are_passed_over() {
+        let prefix = "bluffproof-left-behind";
+        let next = NEXT_TEMP_ID.load(Ordering::Relaxed);
+        let left: Vec<PathBuf> = (next..next + 50)
+            .map(|id| env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id())))
+            .collect();
+        for path in &left {
+            fs::create_dir(path).expect("left behind");
+        }
+        let fresh = TempDirGuard::new(prefix);
+        for path in &left {
+            fs::remove_dir(path).expect("clean up");
+        }
+        assert!(!left.contains(&fresh.expect("a new directory").path().to_path_buf()));
     }
 
     #[test]
@@ -4469,743 +3565,30 @@ command = ["broken"]
         );
     }
 
-    fn write_script(path: &Path, body: &str) {
+    #[cfg(unix)]
+    #[test]
+    fn toolchain_checks_pass_only_the_version_flag_to_the_tool() {
+        let root = temp_test_dir("elan-run");
+        let elan = root.join("elan");
+        // Like elan 4.5.0, which runs the tool with every argument after its name.
+        write_script(
+            &elan,
+            "#!/bin/sh\n[ \"$1 $2\" = 'run stable' ] && [ $# -eq 4 ] && [ \"$4\" = --version ]\n",
+        );
+        assert_eq!(
+            toolchain::toolchain_commands_run(&elan, None, "stable"),
+            Ok(())
+        );
+        fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    pub(super) fn write_script(path: &Path, body: &str) {
         fs::write(path, body).expect("write test script");
         #[cfg(unix)]
         {
             let mut perms = fs::metadata(path).unwrap().permissions();
             perms.set_mode(0o755);
             fs::set_permissions(path, perms).unwrap();
-        }
-    }
-
-    fn single_reply() -> ParityRequirements<'static> {
-        ParityRequirements {
-            min_valid_replies: 1,
-            targets: Vec::new(),
-            aliases: &EMPTY_ALIASES,
-            route_groups: Vec::new(),
-        }
-    }
-
-    static EMPTY_ALIASES: BTreeMap<&str, &str> = BTreeMap::new();
-
-    const ONE_ORACLE_REQUEST: &str =
-        r#"printf '%s\n' '{"spec":"example","input":{}}' | "$BLUFFPROOF_ORACLE_BIN""#;
-
-    #[test]
-    fn suite_runner_rejects_passing_ordinary_tests_that_skip_the_oracle() {
-        let root = temp_test_dir("oracle-shim");
-        let fake_oracle = root.join("formal/.lake/build/bin/bluffproof-oracle");
-        let idle_oracle = root.join("formal/.lake/build/bin/idle-oracle");
-        let error_only_oracle = root.join("formal/.lake/build/bin/error-only-oracle");
-        write_script(
-            &fake_oracle,
-            "#!/bin/sh\nIFS= read -r request\nprintf '{\"result\":0}\\n'\n",
-        );
-        write_script(&idle_oracle, "#!/bin/sh\nexit 0\n");
-        write_script(
-            &error_only_oracle,
-            "#!/bin/sh\nprintf '{\"error\":\"bad\"}\\n'\n",
-        );
-        let path_env = env::var_os("PATH").unwrap_or_default();
-
-        let no_oracle_call = run_suite_cmd(
-            &Suite::new("Rust", &root, &["sh", "-c", "echo ordinary unit tests ok"]),
-            &fake_oracle,
-            &path_env,
-            None,
-            &single_reply(),
-        );
-        assert!(!no_oracle_call.passed);
-        assert!(
-            no_oracle_call
-                .detail
-                .contains("without invoking BLUFFPROOF_ORACLE_BIN"),
-            "unexpected detail: {}",
-            no_oracle_call.detail
-        );
-
-        for silent_bin in [&idle_oracle, &error_only_oracle] {
-            let no_valid_reply = run_suite_cmd(
-                &Suite::new("Rust", &root, &["sh", "-c", ONE_ORACLE_REQUEST]),
-                silent_bin,
-                &path_env,
-                None,
-                &single_reply(),
-            );
-            assert!(!no_valid_reply.passed);
-            assert!(
-                no_valid_reply
-                    .detail
-                    .contains("without any non-error reply from BLUFFPROOF_ORACLE_BIN"),
-                "unexpected detail: {}",
-                no_valid_reply.detail
-            );
-        }
-
-        let with_oracle_call = run_suite_cmd(
-            &Suite::new("Rust", &root, &["sh", "-c", ONE_ORACLE_REQUEST]),
-            &fake_oracle,
-            &path_env,
-            None,
-            &single_reply(),
-        );
-        assert!(
-            with_oracle_call.passed,
-            "detail: {}",
-            with_oracle_call.detail
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn oracle_replies_are_written_before_the_oracle_exit_is_observed() {
-        let root = temp_test_dir("oracle-shim-flush");
-        let chatty_oracle = root.join("formal/.lake/build/bin/bluffproof-oracle");
-        let replies = root.join("replies.ndjson");
-        write_script(
-            &chatty_oracle,
-            &format!(
-                "#!/bin/sh\nIFS= read -r request\nexec cat '{}'\n",
-                replies.display()
-            ),
-        );
-        // The replies fill the suite's pipe and spill into the shim's own reply pipe, so an oracle
-        // writing straight to an unread pipe blocks, while a background copy lets it exit with
-        // replies still unwritten. On Linux the suite's pipe is raised to the system maximum first,
-        // because uutils coreutils enlarge the pipes they write.
-        let probe = r#"
-import os
-import subprocess
-import sys
-import time
-
-read_end, write_end = os.pipe()
-capacity = 65536
-if sys.platform == "linux":
-    import fcntl
-    with open("/proc/sys/fs/pipe-max-size") as limit:
-        fcntl.fcntl(write_end, fcntl.F_SETPIPE_SZ, int(limit.read()))
-    capacity = fcntl.fcntl(write_end, fcntl.F_GETPIPE_SZ)
-count = (capacity + 32768) // len(b'{"result":0}\n') + 1
-with open("REPLIES", "wb") as replies:
-    replies.write(b'{"result":0}\n' * count)
-child = subprocess.Popen([os.environ["BLUFFPROOF_ORACLE_BIN"]],
-                         stdin=subprocess.PIPE, stdout=write_end)
-os.close(write_end)
-child.stdin.write(b'{"spec":"example","input":{}}\n')
-child.stdin.close()
-time.sleep(0.5)
-exited = child.poll() is not None
-with os.fdopen(read_end, "rb") as out:
-    lines = out.read().count(b"\n")
-assert child.wait(timeout=5) == 0
-assert lines == count, (lines, count)
-assert not exited, "the oracle exit was observed before its replies were written"
-"#
-        .replace("REPLIES", &replies.display().to_string());
-        let path_env = env::var_os("PATH").unwrap_or_default();
-        let entry = run_suite_cmd(
-            &Suite::new("Python", &root, &["python3", "-c", &probe]),
-            &chatty_oracle,
-            &path_env,
-            None,
-            &single_reply(),
-        );
-        assert!(entry.passed, "detail: {}", entry.detail);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn oracle_shim_handles_restricted_path_and_signals() {
-        let root = temp_test_dir("oracle-shim-signals");
-        let fake_oracle = root.join("formal/.lake/build/bin/bluffproof-oracle");
-        let sleeping_oracle = root.join("formal/.lake/build/bin/sleeping-oracle");
-        write_script(
-            &fake_oracle,
-            "#!/bin/sh\nIFS= read -r request\nprintf '{\"result\":0}\\n'\n",
-        );
-        write_script(
-            &sleeping_oracle,
-            "#!/bin/sh\nIFS= read -r request\nprintf '{\"result\":1}\\n'\nexec /bin/sleep 10\n",
-        );
-        let path_env = env::var_os("PATH").unwrap_or_default();
-
-        let mut restricted_path_suite =
-            Suite::new("Rust", &root, &["/bin/sh", "-c", ONE_ORACLE_REQUEST]);
-        restricted_path_suite
-            .env
-            .insert("PATH".into(), String::new());
-        let restricted_path = run_suite_cmd(
-            &restricted_path_suite,
-            &fake_oracle,
-            &path_env,
-            None,
-            &single_reply(),
-        );
-        assert!(restricted_path.passed, "detail: {}", restricted_path.detail);
-
-        let signal_probe = r#"
-import os
-import select
-import signal
-import subprocess
-
-for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGKILL):
-    child = subprocess.Popen([os.environ["BLUFFPROOF_ORACLE_BIN"]],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    try:
-        child.stdin.write('{"spec":"example","input":{}}\n')
-        child.stdin.flush()
-        assert select.select([child.stdout], [], [], 2)[0], "no oracle reply"
-        assert child.stdout.readline().strip() == '{"result":1}'
-        child.send_signal(sig)
-        assert child.wait(timeout=2) == -sig
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait(timeout=2)
-        child.stdin.close()
-"#;
-        let hung_killed = run_suite_cmd(
-            &Suite::new("Python", &root, &["python3", "-c", signal_probe]),
-            &sleeping_oracle,
-            &path_env,
-            None,
-            &single_reply(),
-        );
-        assert!(hung_killed.passed, "detail: {}", hung_killed.detail);
-        assert!(
-            hung_killed.duration_ms < 4_000,
-            "hung oracle waited {}ms instead of terminating immediately",
-            hung_killed.duration_ms
-        );
-
-        let failing_oracle = root.join("formal/.lake/build/bin/failing-oracle");
-        write_script(
-            &failing_oracle,
-            "#!/bin/sh\nIFS= read -r request\nprintf '{\"result\":2}\\n'\nexit 3\n",
-        );
-        let status = run_suite_cmd(
-            &Suite::new(
-                "Shell",
-                &root,
-                &["sh", "-c", &format!("{ONE_ORACLE_REQUEST}; test $? -eq 3")],
-            ),
-            &failing_oracle,
-            &path_env,
-            None,
-            &single_reply(),
-        );
-        assert!(
-            status.passed,
-            "the oracle exit status passes through: {}",
-            status.detail
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn suite_timeout_bounds_a_runner_and_a_descendant_holding_its_pipes() {
-        let project = tempfile::tempdir().expect("project");
-        let root = project.path();
-        let oracle = root.join("oracle");
-        write_script(&oracle, "#!/bin/sh\nexit 0\n");
-        let path_env = env::var_os("PATH").unwrap_or_default();
-        let script = root.join("suite.sh");
-        fs::write(
-            root.join(".bluffproof.toml"),
-            "[suites.shell]\ncommand = [\"./suite.sh\"]\ntimeout_seconds = 1\n",
-        )
-        .expect("write config");
-        let plan = SuitePlan::resolve(root, &SuiteOptions::default(), false).expect("suite plan");
-        for action in ["exec sleep 6", "sleep 6 & exit 0"] {
-            write_script(
-                &script,
-                &format!(
-                    "#!/bin/sh\nprintf 'stdout marker\\n'\nprintf 'stderr marker\\n' >&2\n{action}\n"
-                ),
-            );
-            let entry = run_suite_cmd(&plan.suites[0], &oracle, &path_env, None, &single_reply());
-            assert!(!entry.passed);
-            assert!(
-                entry.detail.contains("suite timed out (1s limit)"),
-                "{}",
-                entry.detail
-            );
-            assert!(entry.detail.contains("stdout marker"), "{}", entry.detail);
-            assert!(entry.detail.contains("stderr marker"), "{}", entry.detail);
-            assert!(
-                entry.duration_ms < 5_000,
-                "{action}: {}ms",
-                entry.duration_ms
-            );
-            assert_eq!(entry.oracle_replies, None);
-        }
-    }
-
-    #[test]
-    fn oracle_shim_reports_the_signal_that_ended_the_oracle() {
-        let root = temp_test_dir("oracle-shim-death");
-        let oracle = root.join("formal/.lake/build/bin/bluffproof-oracle");
-        write_script(
-            &oracle,
-            r#"#!/bin/sh
-IFS= read -r request
-case "$request" in *'"handled-'*) trap 'exit 7' TERM ;; esac
-printf '{"result":1}\n'
-case "$request" in
-  *'"handled-self-term"'*) kill -TERM $$ ;;
-  *'"handled-term"'*) while :; do sleep 0.05; done ;;
-  *'"self-term"'*) kill -TERM $$ ;;
-  *'"self-kill"'*) kill -KILL $$ ;;
-  *'"self-segv"'*) kill -SEGV $$ ;;
-  *'"exit-seven"'*) exit 7 ;;
-  *'"exit-fallback"'*) exit 200 ;;
-esac
-exit 0
-"#,
-        );
-        let probe = r#"
-import os
-import select
-import signal
-import subprocess
-
-cases = [
-    ("self-term", False, -signal.SIGTERM),
-    ("self-segv", False, -signal.SIGSEGV),
-    ("self-kill", False, -signal.SIGKILL),
-    ("exit-seven", False, 7),
-    ("exit-fallback", False, 200),
-    ("handled-self-term", False, 7),
-    ("handled-term", True, 7),
-]
-for mode, signal_shim, expected in cases:
-    child = subprocess.Popen([os.environ["BLUFFPROOF_ORACLE_BIN"]],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    try:
-        child.stdin.write('{"spec":"example","input":{"mode":"%s"}}\n' % mode)
-        child.stdin.flush()
-        assert select.select([child.stdout], [], [], 2)[0], "no oracle reply"
-        assert child.stdout.readline().strip() == '{"result":1}'
-        if signal_shim:
-            child.send_signal(signal.SIGTERM)
-        status = child.wait(timeout=3)
-        assert status == expected, (mode, status, expected)
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait(timeout=2)
-        child.stdin.close()
-"#;
-        let path_env = env::var_os("PATH").unwrap_or_default();
-        let mut suite = Suite::new("Python", &root, &["python3", "-c", probe]);
-        suite.timeout = Duration::from_secs(15);
-        let entry = run_suite_cmd(&suite, &oracle, &path_env, None, &single_reply());
-        assert!(entry.passed, "detail: {}", entry.detail);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn run_parity_rejects_classic_one_request_smoke_suite() {
-        let root = temp_test_dir("classic-smoke");
-        let binary = root.join("formal/.lake/build/bin/bluffproof-oracle");
-        write_script(
-            &binary,
-            "#!/bin/sh\nIFS= read -r request\nprintf '{\"result\":0}\\n'\n",
-        );
-        let plan = SuitePlan {
-            config_path: None,
-            require_suites: true,
-            filtered_by_name: false,
-            suites: vec![Suite::new(
-                "smoke",
-                &root,
-                &["sh", "-c", ONE_ORACLE_REQUEST],
-            )],
-        };
-        let path_env = env::var_os("PATH").unwrap_or_default();
-        let mut report = VerifyReport::default();
-        assert_eq!(
-            run_parity(
-                &root,
-                Ok(binary),
-                &plan,
-                ParityFeatures::slice(&[]),
-                &path_env,
-                None,
-                &mut report
-            ),
-            1
-        );
-        assert!(
-            report.suites[0]
-                .detail
-                .contains("100 non-error oracle replies, found 1")
-        );
-        fs::remove_dir_all(root).expect("remove smoke test directory");
-    }
-
-    fn parity_feature() -> FeatureSpec {
-        gherkin::parse_feature(
-            Some("01-example"),
-            "\
-Feature: Example
-  Rule: Zero
-    Scenario: Still zero
-      Given value is 0
-      Then result is 0
-",
-        )
-        .expect("parse BDD fixture")
-    }
-
-    fn bdd_parity_runner(route: &str, requests: usize, unique: usize, mode: &str) -> String {
-        format!(
-            r#"
-                i=0
-                offset=0
-                if [ {mode} = no-scenario ]; then offset=1; fi
-                while [ "$i" -lt {requests} ]; do
-                    printf '{{"spec":"{route}","input":{{"value":%d}}}}\n' "$((i % {unique} + offset))"
-                    i=$((i + 1))
-                done | "$BLUFFPROOF_ORACLE_BIN" || exit 1
-                [ {mode} = empty ] && exit 0
-                i=0
-                while [ "$i" -lt {requests} ]; do
-                    input=$((i % {unique} + offset))
-                    actual=0
-                    if [ "$i" = 0 ] && [ {mode} = fabricated ]; then input=9001; fi
-                    if [ "$i" = 0 ] && [ {mode} = wrong ]; then actual=7; fi
-                    printf '{{"spec":"example","input":{{"value":%d}},"actual":{{"result":%d}}}}\n' "$input" "$actual"
-                    i=$((i + 1))
-                done >> "$BLUFFPROOF_PARITY_REPORT"
-            "#
-        )
-    }
-
-    #[test]
-    fn run_parity_needs_bdd_comparisons_and_matching_route_replies() {
-        let root = temp_test_dir("bdd-comparisons");
-        let binary = root.join("formal/.lake/build/bin/bluffproof-oracle");
-        write_script(
-            &binary,
-            "#!/bin/sh\nwhile IFS= read -r request; do printf '{\"result\":0}\\n'; done\n",
-        );
-        let features = [parity_feature()];
-        let path_env = env::var_os("PATH").unwrap_or_default();
-        for (route, requests, unique, mode, failure) in [
-            (
-                "01-example",
-                1,
-                16,
-                "valid",
-                Some("non-error oracle replies, found 1"),
-            ),
-            (
-                "example",
-                1_001,
-                16,
-                "valid",
-                Some("non-error oracle replies, found 0"),
-            ),
-            (
-                "01-example",
-                1_001,
-                16,
-                "empty",
-                Some("BLUFFPROOF_PARITY_REPORT, found 0"),
-            ),
-            (
-                "01-example",
-                1_001,
-                1,
-                "valid",
-                Some("16 distinct parity inputs, found 1"),
-            ),
-            (
-                "01-example",
-                1_001,
-                16,
-                "fabricated",
-                Some("no matching oracle reply"),
-            ),
-            (
-                "01-example",
-                1_001,
-                16,
-                "wrong",
-                Some("actual: {\"result\":7}"),
-            ),
-            (
-                "01-example",
-                1_001,
-                16,
-                "no-scenario",
-                Some("scenario \"Still zero\""),
-            ),
-            ("01-example", 1_001, 16, "valid", None),
-        ] {
-            let runner = bdd_parity_runner(route, requests, unique, mode);
-            let plan = SuitePlan {
-                config_path: None,
-                require_suites: true,
-                filtered_by_name: false,
-                suites: vec![Suite::new("BDD", &root, &["sh", "-c", &runner])],
-            };
-            let mut report = VerifyReport::default();
-            let code = run_parity(
-                &root,
-                Ok(binary.clone()),
-                &plan,
-                ParityFeatures::slice(&features),
-                &path_env,
-                None,
-                &mut report,
-            );
-            assert_eq!(code, i32::from(failure.is_some()), "{report:?}");
-            if let Some(expected) = failure {
-                assert!(report.suites[0].detail.contains(expected), "{report:?}");
-            } else {
-                let human = render_human(&report);
-                assert!(
-                    human.contains("1001 suite-reported comparisons matched oracle"),
-                    "{human}"
-                );
-            }
-        }
-        fs::remove_dir_all(root).expect("remove parity test directory");
-    }
-
-    const FLAGS_FEATURE: &str = r#"
-@slug(01-flags)
-Feature: Flags
-  Rule: Accept
-    Scenario: All clear
-      Given an input
-        """json
-        {"a":false,"b":false,"c":false,"d":false,"e":false,"f":false,"g":false}
-        """
-      When evaluated
-      Then an output
-        """json
-        {"ok":true}
-        """
-    Scenario: All set
-      Given an input
-        """json
-        {"a":true,"b":true,"c":true,"d":true,"e":true,"f":true,"g":true}
-        """
-      When evaluated
-      Then an output
-        """json
-        {"ok":true}
-        """
-"#;
-
-    #[test]
-    fn exhaustive_parity_requires_every_cell_and_keeps_scenario_rows() {
-        let root = temp_test_dir("exhaustive-cells");
-        let binary = root.join("formal/.lake/build/bin/bluffproof-oracle");
-        write_script(
-            &binary,
-            "#!/bin/sh\nwhile IFS= read -r _; do printf '%s\\n' '{\"ok\":true}'; done\n",
-        );
-        let feature = gherkin::parse_feature(Some("01-flags"), FLAGS_FEATURE)
-            .expect("parse 128-cell feature");
-        let cells = gherkin::harness::exhaustive_inputs(&feature).expect("128 cells");
-        assert_eq!(cells.len(), 128);
-        assert_eq!(cells.len() + feature.scenarios.len(), 130);
-        let features = [feature];
-        let suite = root.join("suite.sh");
-        write_script(
-            &suite,
-            r#"#!/bin/sh
-while IFS= read -r input; do
-  printf '%s\n' "{\"spec\":\"01-flags\",\"input\":${input}}"
-done < "$1" | "$BLUFFPROOF_ORACLE_BIN" || exit 1
-while IFS= read -r input; do
-  printf '%s\n' "{\"spec\":\"01-flags\",\"input\":${input},\"actual\":{\"ok\":true}}"
-done < "$1" >> "$BLUFFPROOF_PARITY_REPORT"
-"#,
-        );
-        let mut duplicated = cells.clone();
-        duplicated.remove(1);
-        while duplicated.len() < cells.len() + 2 {
-            duplicated.push(cells[0].clone());
-        }
-        let mut covered = cells.clone();
-        covered.push(cells[0].clone());
-        covered.push(cells[127].clone());
-        let path_env = env::var_os("PATH").unwrap_or_default();
-        for (name, rows, failure) in [
-            (
-                "duplicate",
-                &duplicated,
-                Some("128 distinct parity inputs, found 127"),
-            ),
-            ("covered", &covered, None),
-        ] {
-            let rows_path = root.join(format!("{name}.ndjson"));
-            let body = rows
-                .iter()
-                .map(|row| serde_json::to_string(row).expect("row"))
-                .collect::<Vec<_>>()
-                .join("\n")
-                + "\n";
-            fs::write(&rows_path, body).expect("write rows");
-            let plan = SuitePlan {
-                config_path: None,
-                require_suites: true,
-                filtered_by_name: false,
-                suites: vec![Suite::new(
-                    "BDD",
-                    &root,
-                    &[
-                        "sh",
-                        suite.to_str().expect("suite path"),
-                        rows_path.to_str().expect("rows path"),
-                    ],
-                )],
-            };
-            let mut report = VerifyReport::default();
-            let code = run_parity(
-                &root,
-                Ok(binary.clone()),
-                &plan,
-                ParityFeatures::slice(&features),
-                &path_env,
-                None,
-                &mut report,
-            );
-            assert_eq!(code, i32::from(failure.is_some()), "{name}: {report:?}");
-            if let Some(expected) = failure {
-                assert!(
-                    report.suites[0].detail.contains(expected),
-                    "{name}: {report:?}"
-                );
-            } else {
-                let human = render_human(&report);
-                assert!(
-                    human.contains("130 suite-reported comparisons matched oracle"),
-                    "{human}"
-                );
-            }
-        }
-        fs::remove_dir_all(root).expect("remove exhaustive parity directory");
-    }
-
-    #[test]
-    fn run_parity_requires_coverage_for_every_selected_feature() {
-        let root = temp_test_dir("bdd-coverage");
-        let binary = root.join("formal/.lake/build/bin/bluffproof-oracle");
-        write_script(
-            &binary,
-            "#!/bin/sh\nwhile IFS= read -r request; do printf '{\"result\":0}\\n'; done\n",
-        );
-        let first = parity_feature();
-        let second = gherkin::parse_feature(
-            Some("02-other"),
-            "\
-Feature: Other
-  Rule: Zero
-    Scenario: Still zero
-      Given value is 0
-      Then result is 0
-",
-        )
-        .expect("parse second BDD fixture");
-        let features = [first, second];
-        let mut only_first = Suite::new("FirstOnly", &root, &["sh", "-c", "exit 0"]);
-        only_first.spec = Some("01-example".into());
-        let plan = SuitePlan {
-            config_path: None,
-            require_suites: true,
-            filtered_by_name: false,
-            suites: vec![only_first],
-        };
-        let path_env = env::var_os("PATH").unwrap_or_default();
-        let mut report = VerifyReport::default();
-        let code = run_parity(
-            &root,
-            Ok(binary),
-            &plan,
-            ParityFeatures::slice(&features),
-            &path_env,
-            None,
-            &mut report,
-        );
-        assert_eq!(code, 1);
-        assert_eq!(report.oracle_parity, GateStatus::Failed);
-        assert!(
-            report
-                .failure_excerpt
-                .as_deref()
-                .is_some_and(|text| text.contains("02-other")),
-            "{report:?}"
-        );
-        fs::remove_dir_all(root).expect("remove coverage test directory");
-    }
-
-    #[test]
-    fn built_oracle_checks_the_stripped_alias_even_without_a_parity_suite() {
-        let root = temp_test_dir("scenario-alias");
-        let formal = root.join("formal");
-        let binary = formal.join(".lake/build/bin/bluffproof-oracle");
-        write_script(
-            &binary,
-            r#"#!/bin/sh
-IFS= read -r request
-case "$request" in
-    *'"__bluffproof_probe__"'*) printf '{"error":"invalid input"}\n' ;;
-    *'"01-example"'*) printf '{"result":0}\n' ;;
-    *) printf '{"error":"unknown route"}\n' ;;
-esac
-"#,
-        );
-        let oracle = Ok(OracleTarget {
-            name: "bluffproof-oracle".into(),
-            entry: PathBuf::from("formal/Main.lean"),
-            binary,
-        });
-        let error = verify_bdd_scenarios(&formal, &oracle, &[parity_feature()])
-            .expect_err("reject missing alias");
-        assert!(
-            error.contains("route \"example\"") && error.contains("Still zero"),
-            "{error}"
-        );
-        fs::remove_dir_all(root).expect("remove alias test directory");
-    }
-
-    #[test]
-    fn built_oracle_query_checks_clean_eof_status_and_deadline() {
-        let temp = TempDirGuard::new("scenario-query-test").expect("create query directory");
-        let binary = temp.path().join("oracle");
-        let request = json!({"spec": "example", "input": {}});
-        write_script(
-            &binary,
-            "#!/bin/sh\nIFS= read -r request; if IFS= read -r extra; then exit 7; fi\nprintf '{\"result\":0}\\n'\n",
-        );
-        assert_eq!(
-            query_built_oracle(temp.path(), &binary, temp.path(), &request).expect("clean EOF"),
-            json!({"result": 0})
-        );
-        for (script, expected) in [
-            ("printf '{}\\n{}\\n'", "more than one reply"),
-            ("printf '{}\\n'; exit 7", "exit status: 7"),
-            ("exec /bin/sleep 9", "did not exit within 5 seconds"),
-        ] {
-            write_script(&binary, &format!("#!/bin/sh\n{script}\n"));
-            let error = query_built_oracle(temp.path(), &binary, temp.path(), &request)
-                .expect_err("query must reject malformed execution");
-            assert!(error.contains(expected), "{error}");
         }
     }
 
@@ -5217,6 +3600,8 @@ esac
             suites: Vec::new(),
             require_suites: false,
             filtered_by_name: false,
+            left_out: Vec::new(),
+            max_parallel: 1,
         };
         let mut report = VerifyReport::default();
         let exit_code = run_parity(
@@ -5246,14 +3631,23 @@ esac
     }
 
     #[test]
-    fn oracle_wire_template_matches_workspace_oracle_wire() {
-        let workspace_wire =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/Specs/OracleWire.lean");
-        let Ok(expected) = fs::read_to_string(&workspace_wire) else {
+    fn oracle_wire_template_matches_the_workspace_and_every_example() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !workspace.join("formal/Specs/OracleWire.lean").is_file() {
             // Standalone cargo package builds omit the repository formal/ directory.
             return;
-        };
-        assert_eq!(ORACLE_WIRE_TEMPLATE, expected);
+        }
+        let mut projects = vec![workspace.clone()];
+        for example in fs::read_dir(workspace.join("examples")).expect("examples") {
+            projects.push(example.expect("example").path());
+        }
+        assert!(projects.contains(&workspace.join("examples/openspec-shipping")));
+        for project in projects.iter().filter(|project| project.is_dir()) {
+            let wire = project.join("formal/Specs/OracleWire.lean");
+            let copy = fs::read_to_string(&wire)
+                .unwrap_or_else(|err| panic!("reading {}: {err}", wire.display()));
+            assert!(copy == ORACLE_WIRE_TEMPLATE, "{} is stale", wire.display());
+        }
     }
 
     #[test]
@@ -5351,6 +3745,47 @@ esac
     }
 
     #[test]
+    fn a_manifest_that_keeps_a_parity_test_from_running_is_refused() {
+        let project = tempfile::tempdir().expect("project");
+        let root = project.path();
+        let source =
+            "# Feature: A\n\n## Rule: r\n\n### Scenario: s\n\n- Given a is 1\n- Then b is 1\n";
+        let feature = {
+            let path = Path::new("01-a.feature.md");
+            let (stem, dialect) = gherkin::dialect_and_stem(path);
+            gherkin::parse_feature_with_dialect(stem, source, dialect).expect("feature")
+        };
+        let features = [feature];
+        fs::create_dir(root.join("tests")).expect("tests");
+        fs::write(root.join("tests/01_a_oracle.rs"), "").expect("test");
+        let entry = "[[test]]\nname = \"01_a_oracle\"\n";
+        for (settings, targets, refused) in [
+            ("", String::new(), false),
+            ("autotests = false", String::new(), true),
+            ("autotests = false", entry.to_owned(), false),
+            ("", format!("{entry}path = \"tests/fake.rs\"\n"), true),
+            (
+                "",
+                format!("{entry}path = \"./tests/01_a_oracle.rs\"\n"),
+                false,
+            ),
+            ("", format!("{entry}test = false\n"), true),
+            (
+                "autotests = false",
+                "[[test]]\nname = \"all\"\npath = \"tests/01_a_oracle.rs\"\n".to_owned(),
+                false,
+            ),
+        ] {
+            let manifest = format!("[package]\nname = \"x\"\n{settings}\n{targets}");
+            fs::write(root.join("Cargo.toml"), &manifest).expect("manifest");
+            let checked = check_cargo_targets(root, &features);
+            assert_eq!(checked.is_err(), refused, "{manifest}: {checked:?}");
+        }
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("manifest");
+        assert_eq!(check_cargo_targets(root, &features), Ok(()));
+    }
+
+    #[test]
     fn resolve_elan_dirs_prefers_local_then_env_then_git_ancestor() {
         let root = env::temp_dir().join(format!("bluffproof-elan-dirs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -5430,6 +3865,7 @@ esac
                 selected: &selected,
                 all: &all,
                 routes: &routes,
+                support: &BTreeSet::new(),
             };
             let err = resolve_classic_spec_scope("sample", "01-alpha", scope, true)
                 .expect_err("an unresolved route must not be credited to another spec");
@@ -5440,7 +3876,7 @@ esac
         }
     }
 
-    fn lake_table(config: &str) -> toml::Table {
+    pub(super) fn lake_table(config: &str) -> toml::Table {
         config.parse().expect("parse lakefile")
     }
 
@@ -5472,28 +3908,6 @@ esac
                 env::consts::EXE_SUFFIX
             ))
         );
-    }
-
-    #[test]
-    fn lake_translation_never_removes_a_temp_file_it_did_not_create() {
-        let project = tempfile::tempdir().expect("lake project");
-        fs::write(project.path().join("lakefile.lean"), "").expect("lakefile.lean");
-        let foreign: Vec<PathBuf> = (0..256)
-            .map(|seq| {
-                env::temp_dir().join(format!("bluffproof-lake-{}-{seq}.toml", std::process::id()))
-            })
-            .filter(|path| !path.exists())
-            .collect();
-        for path in &foreign {
-            fs::write(path, "owned by someone else").expect("foreign file");
-        }
-        let parsed = load_effective_lake_toml(project.path(), OsStr::new(""), None);
-        let survived = foreign.iter().filter(|path| path.is_file()).count();
-        for path in &foreign {
-            let _ = fs::remove_file(path);
-        }
-        assert!(parsed.is_err());
-        assert_eq!(survived, foreign.len());
     }
 
     #[test]
@@ -5578,12 +3992,14 @@ esac
         assert_eq!(targets, ["@", "Specs", "Proofs", "bluffproof-oracle"]);
     }
 
-    fn scope_with<'a>(
+    pub(super) fn scope_with<'a>(
         selected: &'a [String],
         all: &'a [String],
         routes: &'a gherkin::compiler::MainRouteMap,
     ) -> ClassicScope<'a> {
+        static NONE: BTreeSet<String> = BTreeSet::new();
         ClassicScope {
+            support: &NONE,
             selected,
             all,
             routes,
@@ -5628,9 +4044,13 @@ esac
         }
     }
 
-    fn classic_only(scope: ClassicScope<'_>, filtered_by_spec: bool) -> ParityFeatures<'_> {
+    pub(super) fn classic_only(
+        scope: ClassicScope<'_>,
+        filtered_by_spec: bool,
+    ) -> ParityFeatures<'_> {
         ParityFeatures {
             selected: &[],
+            inputs: ParityFeatures::slice(&[]).inputs,
             all_slugs: &[],
             filtered_by_spec,
             classic_scope: Some(scope),
@@ -5661,7 +4081,7 @@ esac
     }
 
     #[test]
-    fn unscoped_classic_suite_counts_only_proven_routes() {
+    fn unscoped_classic_suite_needs_evidence_for_every_spec() {
         let all = vec!["Alpha".to_owned(), "Beta".to_owned()];
         let routes = two_module_routes();
         let aliases = BTreeMap::new();
@@ -5674,19 +4094,37 @@ esac
         };
         assert_eq!(
             requirements.route_groups,
-            [(
-                "every proven route".to_owned(),
-                BTreeSet::from(["alpha".to_owned(), "beta".to_owned()])
-            )]
+            [
+                ("Alpha".to_owned(), BTreeSet::from(["alpha".to_owned()])),
+                ("Beta".to_owned(), BTreeSet::from(["beta".to_owned()])),
+            ]
         );
-        let observed = |route: &str| OracleObservations {
-            counts: BTreeMap::from([(route.to_owned(), CLASSIC_MIN_REPLIES)]),
+        let observed = |routes: &[&str]| OracleObservations {
+            counts: routes
+                .iter()
+                .map(|route| ((*route).to_owned(), CLASSIC_MIN_REPLIES))
+                .collect(),
             by_input: BTreeMap::new(),
         };
-        assert!(check_route_groups(&observed("custom"), requirements).is_err());
+        assert!(check_route_groups(&observed(&["custom"]), requirements).is_err());
+        let only_alpha = check_route_groups(&observed(&["alpha", "custom"]), requirements)
+            .expect_err("Beta has no evidence");
+        assert!(
+            only_alpha.contains("spec \"Beta\"") && only_alpha.contains("`spec` key"),
+            "{only_alpha}"
+        );
         assert_eq!(
-            check_route_groups(&observed("alpha"), requirements),
-            Ok(CLASSIC_MIN_REPLIES)
+            check_route_groups(&observed(&["alpha", "beta"]), requirements),
+            Ok(2 * CLASSIC_MIN_REPLIES)
+        );
+        let mut scoped = Suite::new("alpha", Path::new("."), &["true"]);
+        scoped.spec = Some("alpha".into());
+        let err = plan_suite_requirements(std::slice::from_ref(&scoped), specs, &aliases, false)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            err.contains("no selected parity suite covers spec \"Beta\""),
+            "{err}"
         );
         let unproven = gherkin::compiler::MainRouteMap::unproven(
             Path::new("formal/Main.lean"),
@@ -5697,6 +4135,49 @@ esac
             .err()
             .unwrap_or_default();
         assert!(err.contains("slug transformed"), "{err}");
+    }
+
+    #[test]
+    fn support_modules_need_no_evidence_but_unrouted_specs_do() {
+        let dir = tempfile::tempdir().expect("specs");
+        for (name, source) in [
+            ("Alpha", "import Specs.Tiers\ndef evalWireJson := 1\n"),
+            ("AlphaCheck", "import Specs.Alpha\n"),
+            ("Tiers", "def gold := 1\n"),
+            ("TiersCheck", "import Specs.Tiers\n"),
+            ("Loose", "import Specs.Beta\ndef evaluate := 1\n"),
+            ("LooseCheck", "import Specs.Loose\n"),
+            ("Beta", "def evalWireJson := 1\n"),
+        ] {
+            fs::write(dir.path().join(format!("{name}.lean")), source).expect("module");
+        }
+        let support = gherkin::compiler::support_module_stems(dir.path());
+        assert_eq!(support, BTreeSet::from(["Tiers".to_owned()]));
+
+        let routes = two_module_routes();
+        let aliases = BTreeMap::new();
+        let suites = [Suite::new("all", Path::new("."), &["true"])];
+        let plan = |selected: &[&str]| {
+            let all: Vec<String> = selected.iter().map(|stem| (*stem).to_owned()).collect();
+            let scope = ClassicScope {
+                support: &support,
+                ..scope_with(&all, &all, &routes)
+            };
+            plan_suite_requirements(&suites, classic_only(scope, false), &aliases, false).map(
+                |planned| {
+                    let groups = planned[0].1.route_groups.iter();
+                    groups.map(|(stem, _)| stem.clone()).collect::<Vec<_>>()
+                },
+            )
+        };
+        assert_eq!(
+            plan(&["Alpha", "Beta", "Tiers"]).expect("Tiers only supports Alpha"),
+            ["Alpha", "Beta"]
+        );
+        for selected in [&["Alpha", "Loose"][..], &["Tiers"]] {
+            let err = plan(selected).expect_err("no route answers for it");
+            assert!(err.contains("no oracle route proven"), "{err}");
+        }
     }
 
     #[test]
@@ -5711,7 +4192,7 @@ esac
             ]),
             unproven: None,
         };
-        let groups = unscoped_classic_groups("s", scope_with(&selected, &all, &routes))
+        let groups = unscoped_classic_groups("s", false, scope_with(&selected, &all, &routes))
             .expect("Alpha has an owned route");
         assert_eq!(
             groups,
@@ -5719,10 +4200,13 @@ esac
         );
         let aliases = BTreeMap::new();
         let requirements = ParityRequirements {
+            inputs: ParityFeatures::slice(&[]).inputs,
             min_valid_replies: CLASSIC_MIN_REPLIES,
             targets: Vec::new(),
             aliases: &aliases,
             route_groups: groups,
+            min_distinct: CLASSIC_MIN_DISTINCT,
+            unscoped: true,
         };
         let observed = OracleObservations {
             counts: BTreeMap::from([("alpha".to_owned(), 100)]),
@@ -5737,20 +4221,15 @@ esac
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+    use crate::report::{render_human, render_pr_comment};
 
-    fn lake_table(config: &str) -> toml::Table {
+    pub(super) fn lake_table(config: &str) -> toml::Table {
         config.parse().expect("parse lakefile")
     }
 
-    fn write(path: &Path, source: &str) {
+    pub(super) fn write(path: &Path, source: &str) {
         create_dir_all_for(path).expect("create parent");
         fs::write(path, source).expect("write fixture");
-    }
-
-    fn executable(path: &Path, body: &str) {
-        write(path, body);
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fixture");
     }
 
     const HEADER: &str = "import Lean.Data.Json\nimport Specs.Alpha\nopen Lean\n";
@@ -5955,55 +4434,85 @@ def main : IO Unit := do
     }
 
     #[test]
-    fn lake_configuration_errors_keep_lakes_own_message() {
+    fn lake_configuration_errors_name_the_file() {
         let project = tempfile::tempdir().expect("lake project");
         let formal = project.path().join("formal");
+        write(&formal.join("lakefile.toml"), "name = [\n");
+        let err = lake_policy::load(project.path()).expect_err("invalid toml");
+        assert!(err.contains("invalid formal/lakefile.toml"), "{err}");
+
+        // Lake reads lakefile.lean first, so a valid lakefile.toml beside it does not count.
+        write(&formal.join("lakefile.toml"), "name = \"f\"\n");
         write(&formal.join("lakefile.lean"), "import Lake\n");
-        let bin = project.path().join("bin");
-        executable(
-            &bin.join("lake"),
-            "#!/bin/sh\necho 'error: lakefile.lean:3:0: unknown package option' >&2\nexit 1\n",
-        );
-        let err = load_effective_lake_toml(&formal, bin.as_os_str(), None)
-            .expect_err("translate-config fails");
+        let err = lake_policy::load(project.path()).expect_err("lakefile.lean");
         assert!(
-            err.contains("Lake reads lakefile.lean before lakefile.toml")
-                && err.contains("lakefile.lean:3:0: unknown package option"),
+            err.contains("formal/lakefile.lean is not supported")
+                && err.contains("lake translate-config toml"),
             "{err}"
         );
-
-        fs::remove_file(formal.join("lakefile.lean")).expect("rm lakefile.lean");
-        write(&formal.join("lakefile.toml"), "name = [\n");
-        let err =
-            load_effective_lake_toml(&formal, bin.as_os_str(), None).expect_err("invalid toml");
-        assert!(err.contains("lakefile.toml"), "{err}");
     }
 
     #[test]
-    fn doctor_resolves_a_lakefile_lean_oracle_through_lake() {
+    fn doctor_resolves_the_oracle_and_rejects_a_lakefile_lean() {
         let project = tempfile::tempdir().expect("lake project");
         let root = project.path();
         let formal = root.join("formal");
-        write(&formal.join("lakefile.lean"), "import Lake\n");
+        write(
+            &formal.join("lakefile.toml"),
+            "name = \"f\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Oracle.Entry\"\n",
+        );
         write(
             &formal.join("Oracle/Entry.lean"),
             "def main : IO Unit := pure ()\n",
         );
-        let bin = root.join("bin");
-        executable(
-            &bin.join("lake"),
-            "#!/bin/sh\nprintf 'name = \"f\"\\n[[lean_exe]]\\nname = \"bluffproof-oracle\"\\nroot = \"Oracle.Entry\"\\n' > \"$3\"\n",
-        );
-        let status = oracle_build_readiness(root, bin.as_os_str(), None, None, None)
-            .expect("ready to build");
+        let status = oracle_build_readiness(root, None, None).expect("ready to build");
         assert!(status.starts_with("ready to build"), "{status}");
         assert!(status.contains("Oracle/Entry.lean"), "{status}");
 
-        write(&formal.join("Oracle/Entry.lean"), "");
         fs::remove_file(formal.join("Oracle/Entry.lean")).expect("rm entry");
-        let err = oracle_build_readiness(root, bin.as_os_str(), None, None, None)
-            .expect_err("missing entry");
+        let err = oracle_build_readiness(root, None, None).expect_err("missing entry");
         assert!(err.contains("has no source file"), "{err}");
+
+        write(&formal.join("lakefile.lean"), "import Lake\n");
+        let err = oracle_build_readiness(root, None, None).expect_err("lakefile.lean");
+        assert!(err.contains("is not supported"), "{err}");
+    }
+
+    #[test]
+    fn one_module_with_two_source_files_is_rejected() {
+        let project = tempfile::tempdir().expect("lake project");
+        let formal = project.path();
+        write(&formal.join("a/Helper.lean"), "");
+        write(&formal.join("b/Helper.lean"), "");
+        let lakefile = |second: &str| {
+            format!("[[lean_lib]]\nname = \"A\"\nsrcDir = \"a\"\nroots = [\"Helper\"]\n{second}")
+                .parse::<toml::Table>()
+                .expect("toml")
+        };
+        one_source_per_module(formal, &lakefile("")).expect("one library");
+        for second in [
+            "[[lean_lib]]\nname = \"B\"\nsrcDir = \"b\"\nroots = [\"Helper\"]\n",
+            "[[lean_exe]]\nname = \"b\"\nsrcDir = \"b\"\nroot = \"Helper\"\n",
+        ] {
+            let err = one_source_per_module(formal, &lakefile(second)).expect_err(second);
+            assert!(
+                err.contains("module `Helper` has a source file in both"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_virtual_environment_supplies_no_lean_tools() {
+        let root = Path::new("/project");
+        let path = env::join_paths(["/project/.venv/bin", "/usr/bin"]).expect("PATH");
+        assert_eq!(lean_path_env(&path, root), OsString::from("/usr/bin"));
+
+        // One under another name, which an activated shell puts on the path.
+        let other = tempfile::tempdir().expect("environment");
+        fs::write(other.path().join("pyvenv.cfg"), "").expect("marker");
+        let path = env::join_paths([other.path().join("bin"), "/usr/bin".into()]).expect("PATH");
+        assert_eq!(lean_path_env(&path, root), OsString::from("/usr/bin"));
     }
 
     #[test]
@@ -6011,14 +4520,8 @@ def main : IO Unit := do
         let project = tempfile::tempdir().expect("override project");
         let oracle = project.path().join("custom-oracle");
         write(&oracle, "");
-        let status = oracle_build_readiness(
-            project.path(),
-            OsStr::new(""),
-            None,
-            None,
-            Some(oracle.as_os_str()),
-        )
-        .expect("override exists");
+        let status = oracle_build_readiness(project.path(), None, Some(oracle.as_os_str()))
+            .expect("override exists");
         assert!(
             status.contains("LEAN_ORACLE_BIN") && status.contains("not checked"),
             "{status}"
@@ -6050,8 +4553,8 @@ def main : IO Unit := do
         assert!(note.contains("BLUFFPROOF_ORACLE_BIN"), "{note}");
         assert!(render_human(&report).contains("source not checked"));
         assert!(render_pr_comment(&report, "<!-- m -->").contains("BLUFFPROOF_ORACLE_BIN"));
-        assert!(verify_json(&report).contains("\"oracleOverride\""));
-        assert!(!verify_json(&VerifyReport::default()).contains("oracleOverride"));
+        assert!(report.to_json().contains("\"oracleOverride\""));
+        assert!(!VerifyReport::default().to_json().contains("oracleOverride"));
     }
 
     #[test]
@@ -6211,6 +4714,7 @@ def main : IO Unit := do
             selected: &all,
             all: &all,
             routes: &map,
+            support: &BTreeSet::new(),
         };
         let (stem, owned) = resolve_classic_spec_scope("s", "alpha", scope, false)
             .expect("alpha is a known spec")
@@ -6269,6 +4773,7 @@ def main : IO Unit := do
             selected: &all,
             all: &all,
             routes: &map,
+            support: &BTreeSet::new(),
         };
         let err = resolve_classic_spec_scope("s", "rate-limit", scope, false)
             .expect_err("no route is credited");
@@ -6345,308 +4850,6 @@ def main : IO Unit := do
             let map = routes(dir.path(), "formal/src/Main.lean", "formal/src/Specs");
             assert!(map.unproven.is_some(), "{call}: {:?}", map.routes);
         }
-    }
-
-    #[test]
-    fn lake_outputs_follow_the_package_layout() {
-        let project = tempfile::tempdir().expect("build dir project");
-        let root = project.path();
-        let formal = root.join("formal");
-        let lakefile = lake_table(
-            "name = \"f\"\nbuildDir = \"out\"\n[[lean_lib]]\nname = \"Specs\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n[[lean_exe]]\nname = \"«+Worker»\"\nroot = \"Main\"\n",
-        );
-        let outputs = lake_outputs(root, &lakefile)
-            .expect("output directories")
-            .expect("a custom buildDir");
-        let exe =
-            |name: &str| PathBuf::from(format!("formal/out/bin/{name}{}", env::consts::EXE_SUFFIX));
-        let shared = env::consts::DLL_EXTENSION;
-        let mut files = vec![exe("bluffproof-oracle"), exe("+Worker")];
-        let prefixes: &[&str] = if cfg!(windows) {
-            &["", "lib"]
-        } else {
-            &["lib"]
-        };
-        for prefix in prefixes {
-            for name in [
-                format!("{prefix}f_Specs.a"),
-                format!("{prefix}f_Specs.a.export"),
-                format!("{prefix}f_Specs.{shared}"),
-            ] {
-                files.push(PathBuf::from("formal/out/lib").join(name));
-            }
-        }
-        assert_eq!(
-            outputs,
-            LakeOutputs {
-                build_dir: PathBuf::from("formal/out"),
-                lean_lib_dir: PathBuf::from("formal/out/lib/lean"),
-                ir_dir: PathBuf::from("formal/out/ir"),
-                bin_dir: PathBuf::from("formal/out/bin"),
-                native_lib_dir: PathBuf::from("formal/out/lib"),
-                source_roots: vec![PathBuf::from("formal")],
-                files,
-            }
-        );
-        for default in [
-            "name = \"f\"\n",
-            "name = \"f\"\nbuildDir = \".lake/build\"\n",
-        ] {
-            assert_eq!(lake_outputs(root, &lake_table(default)), Ok(None));
-        }
-        write(&formal.join("src/models/Specs/Alpha.lean"), "");
-        let relocated = lake_outputs(
-            root,
-            &lake_table(
-                "name = \"f\"\nbuildDir = \"out\"\nbinDir = \"exe\"\nirDir = \"c\"\nsrcDir = \"src\"\n[[lean_lib]]\nname = \"Specs\"\nsrcDir = \"models\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\nexeName = \"./oracle\"\n",
-            ),
-        )
-        .expect("relocated outputs")
-        .expect("a custom buildDir");
-        let precompiled = lake_outputs(
-            root,
-            &lake_table(
-                "name = \"f\"\nbuildDir = \"out\"\nirDir = \"c\"\nsrcDir = \"src\"\n[[lean_lib]]\nname = \"Specs\"\nsrcDir = \"models\"\nprecompileModules = true\n",
-            ),
-        )
-        .expect("precompiled outputs")
-        .expect("a custom buildDir");
-        assert_eq!(relocated.ir_dir, PathBuf::from("formal/out/c"));
-        assert_eq!(
-            relocated.source_roots,
-            [
-                PathBuf::from("formal/src"),
-                PathBuf::from("formal/src/models")
-            ]
-        );
-        let renamed = PathBuf::from(format!("formal/out/exe/oracle{}", env::consts::EXE_SUFFIX));
-        assert!(relocated.files.contains(&renamed), "{:?}", relocated.files);
-        let module_library = PathBuf::from(format!("formal/out/lib/lean/f_Specs_Alpha.{shared}"));
-        assert!(
-            precompiled.files.contains(&module_library),
-            "{:?}",
-            precompiled.files
-        );
-        let shared_module = PathBuf::from(format!("formal/out/lib/lean/f_Specs_Alpha.{shared}"));
-        assert!(
-            !relocated.files.contains(&shared_module),
-            "{:?}",
-            relocated.files
-        );
-    }
-
-    #[test]
-    fn precompiled_module_libraries_belong_to_their_library() {
-        let project = tempfile::tempdir().expect("build dir project");
-        let root = project.path();
-        let formal = root.join("formal");
-        for module in [
-            "Specs",
-            "Specs/Alpha",
-            "Worker",
-            "Other",
-            "Tools/Gen",
-            "D",
-            "D/Sub",
-            "E",
-            "E/Sub",
-            "F",
-            "F/Sub",
-            "B/C/Deep",
-            "B/Other",
-        ] {
-            write(&formal.join(format!("src/{module}.lean")), "");
-        }
-        let shared = env::consts::DLL_EXTENSION;
-        let module_libraries = |config: &str| {
-            let outputs = lake_outputs(root, &lake_table(config))
-                .expect("output directories")
-                .expect("a custom buildDir");
-            outputs
-                .files
-                .iter()
-                .filter_map(|file| file.strip_prefix("formal/out/lib/lean").ok())
-                .filter_map(|file| file.to_str()?.strip_suffix(&format!(".{shared}")))
-                .map(str::to_owned)
-                .collect::<BTreeSet<_>>()
-        };
-        let names = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect::<BTreeSet<_>>()
-        };
-        let layout = "name = \"f\"\nbuildDir = \"out\"\nsrcDir = \"src\"\n";
-        let others = "[[lean_lib]]\nname = \"Other\"\n[[lean_exe]]\nname = \"«+Worker»\"\nroot = \"Worker\"\n";
-        assert_eq!(
-            module_libraries(&format!(
-                "{layout}[[lean_lib]]\nname = \"Specs\"\nprecompileModules = true\n{others}"
-            )),
-            names(&["f_Specs", "f_Specs_Alpha"])
-        );
-        assert_eq!(
-            module_libraries(&format!(
-                "{layout}precompileModules = true\n[[lean_lib]]\nname = \"Specs\"\n{others}"
-            )),
-            names(&["f_Specs", "f_Specs_Alpha", "f_Other"])
-        );
-        assert_eq!(
-            module_libraries(&format!(
-                "{layout}[[lean_lib]]\nname = \"Globbed\"\nroots = [\"A\", \"B.C\"]\nglobs = [\"D.+\", \"E.*\", \"F\"]\nprecompileModules = true\n{others}"
-            )),
-            names(&["f_D_Sub", "f_E", "f_E_Sub", "f_F"]),
-            "a root counts only when a glob matches it, as in `isBuildableModule`"
-        );
-        write(&formal.join("src/tools/Tools/Gen.lean"), "");
-        assert_eq!(
-            module_libraries(&format!(
-                "{layout}[[lean_lib]]\nname = \"Tools\"\nsrcDir = \"tools\"\nglobs = [\"Tools.*\"]\nprecompileModules = true\n{others}"
-            )),
-            names(&["f_Tools_Gen"]),
-            "only modules under the library's own srcDir"
-        );
-        assert_eq!(
-            module_libraries(&format!(
-                "{layout}[[lean_lib]]\nname = \"Specs\"\nglobs = 3\nprecompileModules = true\n{others}"
-            )),
-            names(&[]),
-            "an unreadable glob accounts for no module libraries"
-        );
-    }
-
-    #[test]
-    fn every_accepted_layout_survives_the_stamp() {
-        let project = tempfile::tempdir().expect("build dir project");
-        let root = project.path();
-        write(&root.join("formal/src/Specs/Alpha.lean"), "");
-        let targets = "[[lean_lib]]\nname = \"Specs\"\nprecompileModules = true\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n";
-        for layout in [
-            "buildDir = \"out\"",
-            "buildDir = \".\"",
-            "buildDir = \"target\"\nsrcDir = \"src\"",
-            "buildDir = \"out\"\nsrcDir = \"out\"",
-            "buildDir = \"out\"\nsrcDir = \"out/src\"",
-            "buildDir = \"out\"\nbinDir = \"exe/bin\"\nleanLibDir = \"lean\"\nnativeLibDir = \"native\"\nirDir = \"c\"",
-        ] {
-            for extra in ["", "exeName = \"sub/oracle\"\n"] {
-                let config = format!("name = \"f\"\n{layout}\n{targets}{extra}");
-                let outputs = lake_outputs(root, &lake_table(&config))
-                    .expect("an accepted layout")
-                    .expect("a custom buildDir");
-                assert_eq!(
-                    agents::stamp_round_trip(root, &outputs).as_ref(),
-                    Some(&outputs),
-                    "{config}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn inputs_changed_during_verification_are_named() {
-        let project = tempfile::tempdir().expect("build dir project");
-        let root = project.path();
-        let formal = root.join("formal");
-        write(&formal.join("Main.lean"), "");
-        write(&formal.join("out/bin/bluffproof-oracle.pdb"), "[1]");
-        let lakefile = lake_table(
-            "name = \"f\"\nbuildDir = \"out\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n",
-        );
-        let outputs = lake_outputs(root, &lakefile)
-            .expect("output directories")
-            .expect("a custom buildDir");
-        let snapshot = || snapshot_excluding_lake_outputs(root, None, &[], Some(&outputs));
-        let before = snapshot().expect("snapshot");
-        require_snapshot(&before, &snapshot, Some(&outputs)).expect("unchanged inputs");
-        write(&formal.join("out/bin/bluffproof-oracle.pdb"), "[2]");
-        write(&root.join("model.rs"), "changed");
-        let err = require_snapshot(&before, &snapshot, Some(&outputs)).expect_err("changed");
-        assert_eq!(
-            err,
-            "verification inputs changed during verification. Run `bluffproof verify` again. Changed: `formal/out/bin/bluffproof-oracle.pdb` (in the Lake buildDir `formal/out`, but not a file verification knows Lake writes), `model.rs`."
-        );
-    }
-
-    #[test]
-    fn a_custom_build_dir_snapshot_leaves_out_only_what_lake_accounts_for() {
-        let project = tempfile::tempdir().expect("build dir project");
-        let root = project.path();
-        let formal = root.join("formal");
-        write(&formal.join("Main.lean"), "");
-        write(&formal.join("out/lib/lean/Main.olean"), "built");
-        write(&formal.join("out/cases.json"), "[1]");
-        let lakefile = lake_table(
-            "name = \"f\"\nbuildDir = \"out\"\n[[lean_lib]]\nname = \"Specs\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n",
-        );
-        let outputs = lake_outputs(root, &lakefile)
-            .expect("output directories")
-            .expect("a custom buildDir");
-        let snapshot =
-            || snapshot_excluding_lake_outputs(root, None, &[], Some(&outputs)).expect("snapshot");
-        write(&formal.join("out/lib/cases.json"), "[1]");
-        let before = snapshot();
-        write(
-            &formal.join("out/bin/bluffproof-oracle"),
-            "\u{7f}ELF binary",
-        );
-        write(&formal.join("out/ir/Main.c"), "code");
-        write(&formal.join("out/ir/Main.c.o.export.trace"), "{}");
-        write(&formal.join("out/lib/lean/Main.olean"), "rebuilt");
-        write(&formal.join("out/lib/libf_Specs.a"), "archive");
-        assert_eq!(snapshot(), before);
-        write(&formal.join("out/cases.json"), "[2]");
-        assert_ne!(snapshot(), before, "a data file under buildDir is an input");
-        for data in [
-            "out/lib/cases.json",
-            "out/lib/cases.olean",
-            "out/lib/lean/Cases.olean",
-            "out/lib/lean/cases.json.trace",
-            "out/bin/table",
-        ] {
-            write(&formal.join(data), "\u{7f}ELF [1]");
-            let before = snapshot();
-            write(&formal.join(data), "\u{7f}ELF [2]");
-            assert_ne!(snapshot(), before, "{data} is an input");
-        }
-
-        for layout in ["buildDir = \".\"", "srcDir = \"out\"\nbuildDir = \"out\""] {
-            let table = lake_table(&format!("name = \"f\"\n{layout}\n"));
-            assert!(lake_outputs(root, &table).is_ok(), "{layout}");
-        }
-        for overlapping in [
-            "srcDir = \"out/bin\"\nbuildDir = \"out\"",
-            "buildDir = \"src\"\nsrcDir = \"src/lib\"",
-            "buildDir = \"out\"\nbinDir = \".\"\nsrcDir = \"out/src\"",
-        ] {
-            let err = lake_outputs(root, &lake_table(&format!("name = \"f\"\n{overlapping}\n")))
-                .expect_err("output directory holding sources");
-            assert!(err.contains("buildDir"), "{overlapping}: {err}");
-        }
-        write(&formal.join("out/ir/Stray.lean"), "");
-        let err = lake_outputs(root, &lakefile).expect_err("Lean source in an output");
-        assert!(err.contains("holds Lake sources"), "{err}");
-    }
-
-    #[test]
-    fn lake_library_names_are_mangled_like_lean() {
-        // Expected values from `mkModuleInitializationStem` in Lean v4.36.0.
-        let name = |parts: &[&str]| {
-            mangle_name(
-                &parts
-                    .iter()
-                    .map(|part| (*part).to_owned())
-                    .collect::<Vec<_>>(),
-                "formal_",
-            )
-        };
-        assert_eq!(name(&["Specs", "Alpha"]), "formal_Specs_Alpha");
-        assert_eq!(name(&["Oracle.Main"]), "formal_Oracle_x2eMain");
-        assert_eq!(name(&["my_lib"]), "formal_my__lib");
-        assert_eq!(name(&["A", "1b"]), "formal_A_001b");
-        assert_eq!(name(&["a_", "b"]), "formal_a___00b");
-        assert_eq!(name(&["x", "_x41"]), "formal_x_00__x41");
-        assert_eq!(name(&["λ"]), "formal_00_u03bb");
-        assert_eq!(mangle_text("my-pkg"), "my_x2dpkg");
     }
 
     #[test]

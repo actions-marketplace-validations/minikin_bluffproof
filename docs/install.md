@@ -13,8 +13,8 @@ bluffproof toolchain --local                # elan and the pinned Lean, into .el
 bluffproof doctor                           # last line is Ready. or Not ready: <reason>
 ```
 
-Use `--lang python` or `--lang rust` for those projects. [Getting started](getting-started.md)
-continues from here.
+Use `--lang python` or `--lang rust` for those projects. The [tutorial](getting-started.md) goes
+through the whole workflow.
 
 ## The CLI
 
@@ -42,7 +42,21 @@ four Unix targets and a `SHA256SUMS` file.
 | macOS Apple Silicon | `bluffproof-<tag>-aarch64-apple-darwin.tar.gz` |
 
 On Windows, run Bluffproof inside WSL2 using the Linux target. Native Windows shells are
-not supported.
+not supported. The code compiles there, but nothing tests it.
+
+Releases newer than 0.1.0 also carry a build provenance attestation for each archive. With
+the [GitHub CLI](https://cli.github.com), check that the release workflow of this
+repository built the file you downloaded:
+
+```bash
+gh attestation verify <archive>.tar.gz --repo minikin/bluffproof \
+  --signer-workflow minikin/bluffproof/.github/workflows/release.yml
+```
+
+`SHA256SUMS` comes from the same place as the archive, so it detects a damaged download,
+not a replaced one. The attestation is signed separately. The GitHub Action makes this check
+itself when it downloads a release and the runner has a logged-in GitHub CLI 2.49 or later, as
+the runners of GitHub do. Without one it says that the provenance was not checked.
 
 For release `v0.1.0`, this picks the target from `uname`, downloads its archive and
 `SHA256SUMS`, checks the archive against its line in `SHA256SUMS` with `sha256sum` or
@@ -99,13 +113,22 @@ creates it, pinned to `leanprover/lean4:v4.36.0`.
 bluffproof toolchain --local
 ```
 
+The download is large: Lean 4.36.0 takes 3.1 GB on disk on Linux x86_64.
+
 `--local` installs elan and the pinned toolchain into `.elan/` in the project root, which
 `verify` and `doctor` find without any `PATH` change. Add `.elan/` to `.gitignore`.
+Whoever can change the project can also change a toolchain in it, so `verify` prints a warning with
+its path. Where that matters, install Lean outside the project and use `verify --fresh`.
+Never commit `.elan/`: `toolchain --local`, `doctor` and `verify` refuse one that Git tracks,
+because it would come with a clone or a pull request and could accept any proof. `toolchain
+--local` also refuses a `.elan` that is a symbolic link, and one that already exists in a directory
+without a Git repository, where nothing shows who put it there.
 Without `--local`, the toolchain goes into `$ELAN_HOME`, or `~/.elan` when that is unset.
-When elan is not installed yet, `toolchain` downloads its installer with `curl` and runs it
-with `sh`.
+When elan is not installed yet, `toolchain` downloads a pinned elan release with `curl`,
+checks its SHA-256 with `sha256sum` or `shasum`, and only then runs it. It does this on
+Linux and macOS, x86_64 and arm64. Elsewhere, install elan yourself first.
 
-The command is idempotent. A second run prints
+The command is idempotent. A second run in a Git repository prints
 `leanprover/lean4:v4.36.0 is already installed.`
 
 To share one elan cache across worktrees or CI jobs, set `BLUFFPROOF_ELAN_HOME`
@@ -124,26 +147,16 @@ Install the toolchain before starting parallel worktrees. Each project uses its 
 
 ## Test runners
 
-`verify` runs your tests with the tools you already use. Without a `.bluffproof.toml`, it
-picks one suite per manifest at the project root.
+`verify` runs your tests with the tools you already use. Without a `.bluffproof.toml`, it runs one
+suite for each `Cargo.toml`, `package.json` and `pyproject.toml` at the project root.
+[Automatic detection](reference/config.md#automatic-detection) lists the commands.
 
-| Manifest | Command | Used when |
-|---|---|---|
-| `Cargo.toml` | `cargo test --locked --workspace` | Always |
-| `package.json` | `./node_modules/.bin/vitest run` | vitest is installed in `node_modules/.bin` or declared in `package.json`, or the fallback below does not apply |
-| `package.json` | `node --test tests/<name>.oracle.test.ts` for every generated TypeScript test | vitest is neither installed nor declared, and at least one `tests/*.oracle.test.ts` file exists |
-| `pyproject.toml` | `pytest`, from `.venv/bin` or `PATH` | `.venv/bin/pytest` exists, or the fallback below does not apply |
-| `pyproject.toml` | `python3 -m unittest discover -s tests -p test_*_oracle.py` | `.venv/bin/pytest` is absent, `specs/` holds a `.feature.md` or `.feature` file, and at least one `tests/*_oracle.py` file exists |
+The parity tests that `bluffproof compile` generates need no extra packages: Rust needs `cargo`,
+TypeScript needs a Node.js release that runs TypeScript files directly (22.18 or later), and Python
+needs `python3`. When `proptest`, `fast-check`, `hypothesis` or vitest is a dependency, the test uses
+it.
 
-When vitest is declared in `package.json` but `npm ci` has not run, `verify` and `doctor`
-report `./node_modules/.bin/vitest` as missing and tell you to run `npm ci`. The fallbacks let
-the parity tests that `bluffproof compile` generates run without extra packages. A
-TypeScript test under `node --test` needs a Node.js release that strips TypeScript types by
-default. The generated Rust test needs only `cargo`. When `proptest`, `fast-check`,
-`hypothesis` or vitest becomes a dependency, the next `bluffproof compile` switches the
-generated test to it.
-
-Hand-written property tests use the usual runners. Install them as you normally would.
+The parity test of a hand-written spec uses the usual runners. Install them as you normally would.
 
 | Suite | Needs | Guide |
 |---|---|---|
@@ -151,7 +164,8 @@ Hand-written property tests use the usual runners. Install them as you normally 
 | Python | `pytest` and `hypothesis` on `PATH` or in `.venv/bin` at the project root | [Python](guides/python.md) |
 | Rust | `cargo`, and `proptest` and `serde_json` as dev-dependencies | [Rust](guides/rust.md) |
 
-A virtual environment in `.venv/` works without activation.
+A virtual environment in `.venv/` works without activation. It is used for the test suites only:
+`elan`, `lean` and `lake` never come from a virtual environment.
 
 ```bash
 uv venv .venv
@@ -169,14 +183,9 @@ bluffproof agents
 bluffproof agents --check
 ```
 
-The hooks call `.agents/hooks/bluffproof-hook.sh`, which runs `$BLUFFPROOF_BIN`, else
-`bluffproof` from `PATH`. It probes each with `hook --help` and falls through past a
-missing binary or a release without the `hook` subcommand. It never runs a build from your
-project's `target/` directory. Only inside Bluffproof's own Cargo workspace, which has
-`crates/bluffproof/Cargo.toml`, does it try `target/release/bluffproof` and then
-`target/debug/bluffproof` between those two. Without a usable binary the hooks allow
-everything, so install the CLI on every machine where an agent works on the project.
-[Coding agents](guides/agents.md#how-a-hook-runs) covers the lookup and what the hooks do.
+The hooks run the `bluffproof` on `PATH`, or the one that `BLUFFPROOF_BIN` names. Without either they
+allow everything, so install the CLI on every machine where an agent works on the project.
+[Coding agents](guides/agents.md) shows what they do.
 
 ## Check the setup
 

@@ -23,7 +23,7 @@ Every request and reply on this page was produced by
 
 | Source | Value |
 |---|---|
-| `BLUFFPROOF_ORACLE_BIN` | Set by `bluffproof verify` for every suite it runs. Points at a recording shim, not at the binary itself. See [How it works](../explanation/how-it-works.md#oracle-parity). |
+| `BLUFFPROOF_ORACLE_BIN` | Set by `bluffproof verify` for every suite it runs. Points at a recording shim, not at the binary itself. See [Parity evidence](evidence.md#how-the-evidence-is-collected). |
 | `LEAN_ORACLE_BIN` | Legacy alias. `verify` sets it to the same shim. |
 | `formal/.lake/build/bin/bluffproof-oracle` | Default build output. A hand-written harness may fall back to it when neither variable is set, as the language guides do, so its tests also run outside `verify`. The parity tests that `compile` generates have no fallback: without `BLUFFPROOF_ORACLE_BIN`, the Rust and TypeScript tests return early and the Python test is skipped. Run them through `bluffproof verify --require-suites`. |
 
@@ -46,11 +46,11 @@ A request is an envelope object with exactly two keys:
 
 `spec` dispatches to the module's `evalWireJson` function through the `dispatchSpec` match
 in `formal/Main.lean`. Each spec documents its input and output shapes in its own Wire
-contract section. [specs/README.md](../../specs/README.md) lists every slug in the corpus.
+contract section. [specs/README.md](../../specs/README.md) lists every slug in the spec library.
 
 The `formal/Main.lean` in this repository also routes a bare object with `config` and
 `requests` keys, with no envelope, to `Specs.TokenBucket`. This keeps the first token-bucket harness
-working. The `Main.lean` that `bluffproof init` writes and the three projects under
+working. The `Main.lean` that `bluffproof init` writes and the projects under
 `examples/` require the envelope.
 
 ## Replies
@@ -79,7 +79,8 @@ and the implementation reject them.
 ## Number encoding
 
 Every numeric field is an unsigned integer in `0 .. 9007199254740991` (2^53 - 1), the range
-JavaScript represents exactly. `validateRawNumberTokens` in `formal/Specs/OracleWire.lean`
+JavaScript represents exactly. An [`@int`](gherkin.md#signed-integers) field
+of a compiled feature is an integer in `-9007199254740991 .. 9007199254740991`. `validateRawNumberTokens` in `formal/Specs/OracleWire.lean`
 scans the raw request text before parsing, so these forms never reach the model:
 
 | Request fragment | Reply |
@@ -87,11 +88,20 @@ scans the raw request text before parsing, so these forms never reach the model:
 | `"start":1.5` | `{"error":"non-canonical integer number token containing '.'"}` |
 | `"start":1e2` | `{"error":"non-canonical integer number token containing 'e'"}` |
 | `"start":-0` | `{"error":"negative or '-0' integer token is not allowed"}` |
+| a number of more than 64 digits | `{"error":"number token longer than 64 digits"}` |
 | `"start":9007199254740992` | `{"error":"field 'intervals[0].start' exceeds MAX_SAFE_INT (9007199254740991)"}` |
+
+Once a compiled feature has an `@int` field, `compile` lets the scanner in `formal/Main.lean`
+accept a minus sign. `-0` is still rejected, and a negative number in an unsigned field is
+rejected by that field's decoder.
 
 The same scanner rejects unpaired UTF-16 surrogate escapes in strings, for example
 `{"error":"unpaired high UTF-16 surrogate escape in JSON string"}`. A valid surrogate pair
 such as `\uD83D\uDE00` is accepted.
+
+Requests must be UTF-8. Lean replaces invalid bytes with U+FFFD while it reads a line, so the
+oracle cannot tell them from a real U+FFFD and rejects both with an error that starts with
+`invalid UTF-8 in request`. To send that character, write the escape `\ufffd`.
 
 ## Object encoding
 
@@ -102,6 +112,9 @@ such as `\uD83D\uDE00` is accepted.
 | Each key once | `{"start":1,"start":2,"stop":3}` | `{"error":"offset 65: duplicate object key \"start\""}` |
 | Structures are objects, not positional arrays | `"intervals":[[1,3]]` | `{"error":"object expected"}` |
 | Unit enum variants are strings, not objects | `"events":[{"kind":{"ack":null}}]` (`aimd-backoff`) | `{"error":"events[0].kind: expected JSON string"}` |
+
+An [`@optional`](gherkin.md#optional-values) field holds `null` or a value.
+Its key must be present either way.
 
 Keys are `camelCase`. A field listed in a spec's wire contract must be present, and
 `checkExactKeys` in each `evalWireJson` rejects any field that is not listed.
@@ -119,7 +132,7 @@ Keys are `camelCase`. A field listed in a spec's wire contract must be present, 
 ## Shared fixtures
 
 [tests/fixtures/shared_wire_rejections.json](../../tests/fixtures/shared_wire_rejections.json)
-holds 42 rejections and 2 acceptances that the Rust, TypeScript and Python corpus suites
+holds 42 rejections and 2 acceptances that the Rust, TypeScript and Python suites of the spec library
 all replay. Each entry has a `spec` slug, a human-readable `reason` and the `raw` input
 text:
 
@@ -145,3 +158,8 @@ Each suite asserts that its own wire decoder and the oracle both reject every en
 
 `bluffproof init` writes a copy of `OracleWire.lean` into new projects. A unit test in
 `crates/bluffproof/src/verify.rs` keeps that template identical to the copy in `formal/`.
+
+`bluffproof compile` resets `formal/Specs/OracleWire.lean` to the shipped copy in a project
+with features. A project with only hand-written specs keeps the copy it started with. To take
+a newer one, run `bluffproof init example --no-agents` in an empty directory, copy its
+`formal/Specs/OracleWire.lean` over yours and run `bluffproof verify`.

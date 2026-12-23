@@ -2,7 +2,16 @@
 
 Each entry starts with the text `bluffproof` prints. In `human` output it follows a
 `Failed stage:` line, under a heading such as `Lake Build details:` or
-`TypeScript suite details:`.
+`TypeScript suite details:`. Search this page for the message, or start from the stage:
+
+| `Failed stage:` | Go to |
+|---|---|
+| `Toolchain` | [Toolchain](#toolchain) |
+| `Forbidden Scan`, `Spec Discovery`, `Lake Build`, `Kernel Check`, `Axiom Audit` | [Lean stages](#lean-stages), then [Gherkin features](#gherkin-features) |
+| `Corpus` | [Gherkin features](#gherkin-features) |
+| `Oracle Parity` | [Oracle Parity](#oracle-parity). For a `Counterexample`, see [Work with failing inputs](guides/failing-inputs.md). |
+| `Config`, `Output`, `Stamp` | [Configuration and flags](#configuration-and-flags) |
+| None: an agent was refused, asked or sent back | [Agent hooks](#agent-hooks) |
 
 ## Toolchain
 
@@ -18,8 +27,26 @@ or `lake is missing` means `bluffproof toolchain --local` has not finished: elan
 present while the pinned toolchain is not downloaded yet. `pinned toolchain <name> is not
 installed` means elan is present but `formal/lean-toolchain` is not in `elan toolchain list`.
 `toolchain --local` downloads that toolchain and does not return until `lean --version` and
-`lake --version` both succeed. When the last line is `Ready.`, Lean, Lake, the oracle and
+`lake --version` both succeed for the pinned toolchain. Those checks use `elan run`, so a
+default toolchain that does not match the pin is not enough. A global `bluffproof toolchain`
+installs into `$ELAN_HOME` or `~/.elan` and checks the same commands there. When `lean` or
+`lake` is on `PATH` but `--version` fails, `doctor` still ends with `Not ready:`. A missing
+`--config` file does too. When the last line is `Ready.`, Lean, Lake, the oracle and
 the selected suites are all available.
+
+**`Git tracks .elan/bin/elan, so the Lean toolchain at <path> comes with the repository`.** Someone
+committed the toolchain. Whoever did could have changed it to accept any proof, so `verify` and
+`doctor` do not run it. Take it out of Git with the command in the message, add `.elan/` to
+`.gitignore`, delete the directory, and run `bluffproof toolchain --local`.
+
+**`<project>/.elan is a symbolic link`** or **`<project>/.elan already exists, and without a Git
+repository nothing shows whether it came with the project`**, from `toolchain --local`. Remove the
+link or the directory and run the command again, or set `BLUFFPROOF_ELAN_HOME` to a directory
+outside the project.
+
+**`lean: in the project, not run`** in `doctor`. The toolchain is inside the repository, as after
+`toolchain --local`. `doctor` never runs a program from there and checks only that the files of the
+pinned version exist. `verify` does run it.
 
 **A Lean build is slow the first time in CI.** Lake compiles every module once. The GitHub
 Action caches `~/.elan` and `formal/.lake`, so later runs rebuild only changed modules.
@@ -28,9 +55,9 @@ Action caches `~/.elan` and `formal/.lake`, so later runs rebuild only changed m
 
 **`Forbidden Lean construct scan failed:` followed by `formal/Specs/Foo.lean:42: forbidden 'native_decide'`.**
 Replace the construct. `decide`, `rfl`, `simp` and `omega` cover what `native_decide`
-was doing in every corpus spec. For `partial`, give the function a structural or
+was doing in every spec of the spec library. For `partial`, give the function a structural or
 `termination_by` measure. The full list is in
-[How it works](explanation/how-it-works.md#forbidden-scan). Keywords inside comments and
+[Forbidden Scan](reference/stages.md#forbidden-scan). Keywords inside comments and
 string literals are ignored, so a match means the token is in code.
 
 **`unterminated Lean block comment` or `unterminated Lean string literal`.** The scanner
@@ -60,36 +87,143 @@ name (`Specs.TokenBucket`) or the file stem (`TokenBucket`), not of the slug
 fail the build too: an unused variable or a deprecated name is enough. A failing `example`
 shows the unsolved goal at its line.
 
-**`lake env leanchecker failed:`.** The output names the module and carries the checker's
-stderr. Read that first: the same heading covers a `leanchecker` that is missing from the
-pinned toolchain (`v4.36.0` ships it), one that fails to start, and any other nonzero exit.
+**`leanchecker failed:`.** The output names the module and carries the checker's stderr. Read
+that first: the same heading covers a checker that fails to start, runs out of time, or exits
+nonzero for another reason.
 Only when the checker reports a rejected declaration did the kernel reject a proof that the
 elaborator accepted, which is worth reporting to the Lean project with that module.
 
 **`theorem 'Specs.Foo.bar' uses disallowed axiom 'Lean.ofReduceBool'`.** Only `propext`,
 `Classical.choice` and `Quot.sound` are allowed. `Lean.ofReduceBool` is the axiom behind
-`native_decide`. The scan forbids `native_decide` under `formal/` but skips
-`formal/.lake/`, so the axiom arrived through a Lake dependency.
+`native_decide`. The scan forbids `native_decide`, so this appears only when something else
+produced the declaration. `declaration` in place of `theorem` means a definition uses the axiom.
 
 **`theorem 'Specs.Foo.bar' uses disallowed axiom 'sorryAx'`.** A proof depends on `sorry`,
-possibly through a definition in another module. The audit reads the axiom list Lean prints
-for each theorem, so a theorem whose name merely contains `sorryAx` passes. A `sorry` in a
+possibly through a definition in another module. The audit follows the declarations
+each theorem uses, so a theorem whose name merely contains `sorryAx` passes. A `sorry` in a
 `private` helper theorem fails the same way.
 
-**`missing #print axioms output for theorem(s): Specs.Foo.bar (Specs.Foo)`.** The audit got no
-axiom list for each theorem named, shown with the module that declares it. It looks a theorem
+**`missing audit records for theorem(s): Specs.Foo.bar (Specs.Foo)`.** The audit found no
+compiled theorem for each one named, shown with the module that declares it. It looks a theorem
 up only among its own module's declarations, so a name that the source scan read but Lean
 declared differently ends here. Check that the declaration in the source carries the name
 the theorem has after elaboration.
 
-**`ambiguous axiom audit: theorem 'Shared.sound' in Specs.Basic and theorem 'Shared.sound' in Specs.Other both resolve to '<name>'`.**
-Two audited theorems map to the same Lean constant, so the audit cannot tell whose axioms it
-read. Rename one of them.
+**`ambiguous axiom audit: theorem Shared.sound resolves to 2 declarations in Specs.Basic`.**
+The module declares a public and a private theorem with one name, so the audit cannot tell
+which one the source means. Rename one of them.
 
-**`malformed audit line: <line>`.** The audit script printed an `ELAB_THM:`,
-`ELAB_PRIVATE_THM:` or `AXIOM_SOURCE:` line without a valid index and JSON-encoded name, and
-`verify` stops rather than guess which theorem it describes. Check that `lake` runs the
-toolchain pinned in `formal/lean-toolchain`, and report the line if it does.
+**`malformed audit line: <line>`**, **`the audit did not finish: its completion record is missing`**
+or **`the audit's records do not match its completion record`.** The audit program printed
+something `verify` does not expect, so it stops rather than guess. Check that
+`formal/lean-toolchain` names a release Bluffproof supports, and report the output if it does.
+
+**`Specs.Foo proves nothing: it needs at least one theorem about its model`.** The spec has no
+theorem, or only trivial private ones. State a property of the model and prove it.
+
+**`theorem 'Specs.Foo.bar' in Specs.Foo states nothing about the model: ...`.** The conclusion
+holds by its form alone, such as `True`, `x = x`, or a repeated hypothesis. State a property
+of the model, or write `private theorem` if it is only a helper lemma.
+
+**`formal/Specs/Foo.lean:12: <construct> is not allowed in a project's Lean file. ...`.** The
+construct can change what later text means, hide an error, or read a file that Lake does not
+watch. The message says what to write instead. The most common ones:
+
+| Construct | Write instead |
+|---|---|
+| `notation`, `infixl`, `macro` | A `def` or `abbrev` that you call by name |
+| `variable`, `include`, `omit` | The binders in each declaration |
+| `local instance`, `scoped instance`, `attribute [instance]` | An `instance` for a type you declare |
+| `open ... renaming`, `export` | `open` and the declared name |
+| `#guard_msgs`, `#eval` | An `example` that states the result |
+| `include_str` | The text itself |
+| `«…»` with a letter outside ASCII, a space at an end, or the words of another name with other spaces | A name of the feature, or an ASCII name |
+
+[Forbidden Scan](reference/stages.md#forbidden-scan) lists what is allowed.
+
+**`INSTANCE:Specs.Foo.instOfNatNat:it is for ..., which names no type of the project, ...`** or
+**`` INSTANCE:Specs.Foo.instBEqOut:`BEq Out` already has the instance ..., so this one changes what the same text means. ... ``**
+An instance decides what a number, `=`, `≤` or `+` means. Declare one only for a `structure` or
+`inductive` type of your own, and only one of each kind. To give a number another meaning, wrap
+it, as in `structure Cents where value : Nat`. To keep a handwritten `BEq`, remove `BEq` and
+`DecidableEq` from the `deriving` clause.
+
+**`` NAME:Specs.Foo.min:the text `min` means this declaration and hides `Min.min` of Lean. ... ``**
+A reader takes `min` for Lean's function, but the text means yours. Rename your declaration, or
+make it a member of a type of yours, as in `def Money.min`, and write `Money.min` wherever you use
+it. Rename a type, for example to `ResultState`. Names that models often use and Lean has
+too: `insert`, `get`, `set`, `max`, `min`, `not`, `id`, `compare`, `modify` and `default`.
+
+**`` NAME:Specs.Foo.Color.none:line 12 of Specs.Foo writes `none`, which means this declaration and not `Option.none` of Lean. ... ``**
+An enum value or a member was written without its type. Write `Color.none`, or `.none` where the
+type is known. In `theorem Color.rule_1` and `def Color.next` Lean looks in `Color` first, so a plain
+`none` means `Color.none` there as well. The same error appears for a function that calls itself by a
+short name that Lean also has: inside `def Tree.insert`, write `Tree.insert`.
+
+**`` NAME:Specs.Foo.rule_1_...:its variable `not` hides `Bool.not` of Lean. ... ``** Rename the
+variable in the theorem or definition.
+
+**`STATEMENT:Specs.Foo.rule_1_...`**, **`INVALID_MODEL:Specs.Foo.evaluate:...`** or
+**`EXAMPLE:Specs.Foo:...`.** The compiled theorem, model or example differs from what its text says
+on its own. State every hypothesis in the theorem, and give `evaluate` exactly the type
+`SpecInput → SpecOutput`.
+
+**``the oracle's `main` uses 'Foo.reply' from Foo. ...``** The oracle may use only its own module,
+`Specs.OracleWire`, Lean and the `evalWireJson` of each spec, so that every reply comes from a
+model with proofs. Move the code into the oracle's module or into the spec.
+
+**`declaration 'evaluate._redArg' in Specs.Foo uses a name the Lean compiler reserves, ...`.**
+The compiler runs a definition with such a name in place of the one it extends. Rename it.
+
+**`Specs.Foo registers an entry with the Lean extension '<name>', which is not known to be harmless data. ...`**,
+**`declaration '<name>' in Specs.Foo uses Lean's elaborator, ...`** or
+**`forbidden macro in Specs.Foo: ...`.** Models and proofs cannot contain code that runs while
+Lean checks them. Remove the attribute, command or declaration. The first message can also
+follow a move to a Lean release newer than Bluffproof knows. Pin `leanprover/lean4:v4.36.0` or
+update Bluffproof.
+
+**``formal/lakefile.toml: `moreLinkArgs` is not an allowed Lake setting. ...``** or
+**`` `leanOptions` sets `debug.skipKernelTC`, which is not an allowed option. ...``** Remove the
+setting. [Lake configuration](reference/stages.md#lake-configuration) lists the allowed ones.
+
+**`formal/lakefile.lean is not supported. ...`.** Lake runs that file as a program. Convert it
+with `cd formal && lake translate-config toml` and delete it.
+
+**``formal/lakefile.toml: dependency `<name>` is not a path dependency. ...``** `verify` checks
+the source of every package it builds. Copy the package into the project and require it with
+`path`. A package that defines tactics or macros, such as Mathlib, fails the Forbidden Scan
+even then.
+
+**``module root `<name>` is built in both <a> and <b>, so Lean cannot tell them apart. ...``**
+Two packages build modules under one top-level name. Rename one, and run `lake clean` in
+`formal/` when the clash is with old build output.
+
+**``formal/lean-toolchain names `<toolchain>`, which is not an official Lean release. ...``** Use a
+release such as `leanprover/lean4:v4.36.0`.
+
+**`` `lake build --wfail` timed out (1800s limit)``**, **`the Lean audit timed out (600s limit)`** or
+**`leanchecker timed out (600s limit)`.** Look for a proof or definition that does not finish.
+If the project needs more time, set `BLUFFPROOF_LEAN_TIMEOUT` to a number of seconds.
+
+**`The process ended with signal: 9 (SIGKILL). The system may have stopped it because memory ran out.`**
+The operating system stopped Lean, so `verify` exits 1 and says nothing about the proofs. Close other programs, avoid running several `verify` commands at
+the same time, or use a machine with more memory. Then run the command again.
+
+**`Lean could not read the compiled modules, so nothing is proved. ...`** A file in
+`formal/.lake/build` is damaged. Run `lake clean` in `formal/`, or `bluffproof verify --fresh`.
+
+**`warning: 1 build outputs in formal/ differ from Lake's record of them. ...`** Something other than Lake
+changed files in `formal/.lake/build`, such as a restored cache or a copied directory. `verify`
+built them again. When you did not expect it, find out what writes there.
+
+**`Lean cannot compute scenario "..." in a proof, although the model returns the expected ...`.** The
+model is right. Lean stops at a function whose recursion ends by a measure, or at text functions of its library.
+Above the examples, write `attribute [simp] f` for each recursive function `f` that `evaluate`
+uses, or prove the step it stops at as a `@[simp] private theorem`. Functions that recurse on a
+smaller part of their argument need neither.
+
+**A Lean message that advises `set_option`.** That command is not allowed in a spec. Set the option
+under `[leanOptions]` in `formal/lakefile.toml`, as in `maxRecDepth = 2000`.
 
 **`elaborated private theorem 'Shared.sound' in Specs.Basic is missing from the axiom audit`**
 or **`elaborated public theorem 'Specs.Foo.bar' in Specs.Foo is missing from audited Check coverage`.**
@@ -135,15 +269,29 @@ messages.
 
 | Message | Fix |
 |---|---|
-| `expected Feature:`, or `expected # Feature:` in a `.feature.md` file | Only comments and `@slug` or `@enum` tags may come before `Feature:` or `# Feature:` |
+| `expected Feature:`, or `expected # Feature:` in a `.feature.md` file | Only comments and `@slug`, `@enum`, `@int` or `@optional` tags may come before `Feature:` or `# Feature:` |
+| `has the value` followed by text and `If you mean that exact text, quote it` | The text has no quotes and could be misread. Write the value the message suggests, or put it in double quotes. [Text without quotes](reference/gherkin.md#text-without-quotes) has the rules. |
+| `no step uses the Examples column "ok"` or `appears only in text that is not checked` | Use `<ok>` in a `Given` or `Then` value, put it in the scenario title if it is a note, or delete the column |
+| `reads as a value, but When text is not checked` | Move the value to a `Given` step. If it is not a value, reword it: `When the checkout is submitted` is fine. In OpenSpec the message says `WHEN`. |
+| `reads as a value, but this step takes its values from the table or JSON under it` | Move the value into the table or the JSON, or reword the text above it |
+| `a table under a step has two columns and starts with` | Add the header `\| field \| value \|`. A list of things goes in a JSON block, as the message shows. |
+| `reads as the value of the field "limit"` | Write the value itself. A scenario cannot refer to another field. |
+| `a Given or When after a Then starts a second action` | Split the scenario in two, or move the step above the first `Then` |
+| `which a reader cannot see or takes for a space` | Delete the invisible character. If it belongs in the text, write its `\u` escape in quotes. |
+| `tags on a rule, scenario or table have no effect` | Delete the tag. Only `@slug`, `@enum`, `@int` and `@optional` above the feature heading are read. |
 | `Examples require a Scenario Outline` | Change the `Scenario:` above the table to `Scenario Outline:` |
 | `When steps do not take DataTable or JSON attachments` | Move the table or JSON block onto a `Given` or `Then` step |
 | `step has no preceding Given, When, or Then` | Start each scenario and background with `Given`, `When` or `Then`, not `And`, `But` or `*` |
 | `scenario requires at least one Then binding` | Give the scenario an output, such as `Then result is 5` |
-| `unknown Examples column <name>` | Add the column to `Examples:`, or fix the placeholder's spelling |
-| `invalid or reserved Lean field name "match"` | Rename the key. Keys are `camelCase` and cannot be Lean keywords. |
-| `expected a supported value, numbers must be safe unsigned integers` | Use an integer from 0 to 9007199254740991. `null`, negatives and fractions have no wire type. |
-| `mismatched field keys` or `inconsistent value types` | Bind the same keys with the same types in every scenario |
+| `unknown Examples column <name>` | Add the column to `Examples:`, or fix the placeholder's spelling. For a literal `<`, write `\u003c` in quoted text. |
+| `invalid or reserved Lean field name "match"` | Rename the field, for example to `matchValue`. Names are `camelCase` and cannot be common Lean keywords, such as `end`, `from`, `at`, `in`, `open` and `class`, or names that Lean declares for every type. |
+| `is a name that Lean declares itself for every type` | Rename the `@enum` variant, such as `rec` or `casesOn` |
+| `is negative; declare the field with` | Add the `@int(<field>)` tag the message names above the feature heading |
+| `declare it with` followed by an `@optional` tag | The field is `null` in a scenario. Add the tag the message names above the feature heading. |
+| `is not a supported number` | Use whole numbers up to 9007199254740991. Write decimals in minor units, such as cents. |
+| `cannot infer the type of an optional value that is null in every scenario` | Add a scenario that gives the field a value |
+| `has no binding` | A tag names a field that no scenario binds. Fix its spelling. `<field>[]` names the elements of an array. |
+| `mismatched field keys` or `inconsistent value types` | Bind the same keys with the same types in every scenario. The message shows both values and where the other one is. |
 | `the same input has contradictory scenario outputs` | Two scenarios give one input two outputs. Fix the one that is wrong. |
 | `must be one of` | The value of an `@enum` field is not one of its variants |
 | `Background must precede scenarios and occur once per scope` | Move the `Background:` above the first scenario of the feature or of its `Rule:` |
@@ -157,14 +305,13 @@ heading, or a `Given`, `When`, `Then`, `And` or `But` step without a `-`, `*` or
 bullet, is an error rather than a description. Write `## Rule: <title>`, `### Scenario: <title>` and
 `- Given ...`. An `Examples:` table needs a `| --- |` separator row after its header row.
 
-[Writing a spec](guides/writing-a-spec.md#gherkin-reference) has the full grammar, and
-[Cucumber Markdown](guides/writing-a-spec.md#cucumber-markdown) the Markdown form.
+[Gherkin reference](reference/gherkin.md) has the full grammar and the Markdown form.
 
 **`public theorem Specs.Clamp.rule_1_result_within_bounds has a tautological conclusion`.**
-Spec Discovery rejects a public theorem in a compiled module whose conclusion is `True` or
+Spec Discovery rejects a public theorem in the module of a Gherkin feature whose conclusion is `True` or
 an equation with the same text on both sides, such as the generated stub
 `evaluate input = evaluate input`. State the rule as a property of the model, as in
-[Writing a spec](guides/writing-a-spec.md#3-write-the-model-and-prove-the-rules).
+[Write a spec](guides/writing-a-spec.md#3-write-the-model-and-prove-the-rules).
 
 **`missing a distinct public theorem for Rule 2: High wins when the bounds cross (expected rule_2_high_wins_when_the_bounds_cross or an immediately preceding rule annotation)`.**
 Every `Rule:` needs its own public theorem, named `rule_<n>_<title>` or placed directly
@@ -179,35 +326,39 @@ no longer matches the decoder that `compile` generated, even though its block te
 |---|---|
 | `missing evalWireJson definition` | The module has no `evalWireJson` definition |
 | `evalWireJson does not reference Specs.Clamp.evaluate` | The decoder never calls the model |
-| `evalWireJson uses handwritten declaration <name>` | The decoder reaches a declaration of `Specs.Clamp` from outside the `GENERATED TYPES` block, such as an `instance : FromJson SpecInput` or `ToJson SpecOutput` you wrote, or a helper that a `local notation` brought in |
+| `evalWireJson uses handwritten declaration <name>` | The decoder reaches a declaration of `Specs.Clamp` from outside the `GENERATED TYPES` block, such as an `instance : FromJson SpecInput` or `ToJson SpecOutput` you wrote |
 | `evalWireJson uses external declaration <name>` | The decoder reaches a declaration from a module other than Lean, `Std` or `Specs.OracleWire` |
+| `<name> is not declared in its generated block` | `evalWireJson`, `SpecInput` or `SpecOutput` was written by hand instead |
+| `the compiled evalWireJson differs from its generated text` | The text of the wire block means something else in this module than in the generated form |
+| `evalWireJson does not use Specs.Clamp.evaluate, ...` | In a spec without a feature file, the decoder does not call the model that the theorems are about |
 
 A handwritten `instance (priority := high) : FromJson SpecInput` placed above the wire
-block, for example, fails with
-`INVALID_WIRE:Specs.Clamp:evalWireJson uses handwritten declaration Specs.Clamp.instFromJsonSpecInput_1`.
-Delete the instance or notation. The derived instances in the types block are the ones the
+block, for example, fails as an `INSTANCE:` that differs from the derived one. Delete the instance. The derived instances in the types block are the ones the
 wire format expects.
 
 **`VACUOUS_THM:Specs.Clamp.rule_1_result_within_bounds:<reason>` in the Axiom Audit.**
-The audit inspects every public theorem of a compiled module after Lean elaborates it and
-names one of four reasons.
+The audit inspects every public theorem of a Gherkin feature after Lean elaborates it. The message
+names the part that says nothing and what to state instead.
 
 | Reason | Meaning |
 |---|---|
-| `missing model reference` | No hypothesis and not the conclusion applies `Specs.Clamp.evaluate` itself. A theorem about a decoy definition with the same body does not count. |
-| `missing universal input parameter` | No call to `evaluate` takes a term built from a universally bound, non-`Prop` parameter. Every call takes closed literals, as in `(evaluate { value := 5, low := 2, high := 10 }).result = 5`, so the theorem says nothing about other inputs. |
-| `contradictory hypothesis` | `contradiction`, `trivial`, `omega` or `simp_all` derives `False` from the hypotheses together, such as `input.high < 0` for a `Nat`, or `input.low < input.high` next to `input.high < input.low` |
-| `tautological conclusion` | The statement still holds when every model call is replaced by an arbitrary value, as `(evaluate input).result ≤ (evaluate input).result + input.low` does |
+| `missing model reference` | The theorem does not apply `Specs.Clamp.evaluate` itself, or only in an assumption that says nothing, such as `(h : evaluate input = out)` for an `out` that is not used. A theorem about a decoy definition with the same body does not count, and neither does one that applies `evaluate` only inside another definition. The message names that definition. |
+| `missing universal input parameter` | Every input of `evaluate` is written out, as in `(evaluate { value := 5, low := 2, high := 10 }).result = 5` or under `(h : input = { value := 5, low := 2, high := 10 })`. The theorem says nothing about other inputs. State conditions on the fields instead. A claim that some input exists has the same problem. Name the input, as in `evaluate { input with low := 0 }`. |
+| `contradictory hypothesis` | No input meets the assumptions, such as `input.high < 0` for a `Nat`, `input.low < input.high` next to `input.high < input.low`, or a structure with two such fields. The message names the assumption, or the ones that exclude each other. |
+| `tautological conclusion` | The statement holds for any function in the place of `evaluate`, as `(evaluate input).result ≤ (evaluate input).result + input.low` does. It also holds when it lists every value of an enum, compares the results of equal inputs, or follows from an assumption about `evaluate` for every input. |
+| `same statement as <theorem>` | Two rules of the feature have one statement. One of the rules is not stated. |
 
-The audit keeps `Specs.Clamp.evaluate` and `evalWireJson` opaque, so a proof that unfolds
-`evaluate` does not rescue a vacuous statement. It unfolds the module's non-recursive helper
-definitions, so a `Prop` or `Bool` helper that is always true fails as a
-`tautological conclusion`. State the rule so that it constrains `evaluate` for every input
-the rule is about. Mark a helper lemma `private` to keep it out of this check. Its axioms
-are still audited.
+State which result `evaluate` gives, and for which inputs. "The same input gives the same result"
+holds for every function, so it needs no rule. Do not assume a fact about `evaluate`: prove it in a
+`private theorem` and use that in the proof.
+
+Do not unfold `evaluate` in the proof to get a vacuous statement through. The audit searches for a proof
+that does not need it, also through definitions and structures of your own. It can miss one, and [a
+reviewer must find those](explanation/trust-boundary.md#empty-theorems-a-reviewer-must-find). Mark a helper lemma `private` to keep it out of this check. Its
+axioms are still audited.
 
 **``formal/Specs/ClampCheck.lean: missing `#print axioms Specs.Clamp.result_within_bounds` ``.**
-You added or renamed a public theorem in a compiled module after the last compile. `bluffproof compile` regenerates
+You added or renamed a public theorem in the module of a Gherkin feature after the last compile. `bluffproof compile` regenerates
 `formal/Specs/ClampCheck.lean` from the theorems in the module.
 
 **``formal/Specs/Clamp.lean is out of sync. Run `bluffproof compile`.`` from `compile` itself.**
@@ -217,6 +368,12 @@ and its `END`, then `-- BEGIN GENERATED WIRE` and its `END`, then
 to rewrite. Restore the markers from version control, or move your model and proofs aside,
 delete the module and compile again. A module from an earlier release, with one
 `TYPES AND WIRE` block and a `mutual` block, is converted without this error.
+
+**`the generated files are written, but code outside them no longer fits the feature`.** The
+feature changed, and a model or theorem you wrote still refers to the old version. Each line
+below the message names a file, a line and the change to make. The generated files are already
+up to date, so fix the code and run `bluffproof compile` again. See
+[Placeholders and edited code](reference/cli.md#placeholders-and-edited-code).
 
 **`formal/Main.lean already uses a route for "01-clamp"`.** An arm for the same spec module
 serves a route the new arm needs, plus a route `compile` cannot account for, such as a
@@ -242,8 +399,9 @@ spec "01-clamp", route "01-clamp", scenario "A value inside the bounds is unchan
 ```
 
 The `example` proofs already check `evaluate`, and Spec Discovery rejects a hand-edited
-`formal/Main.lean`, so a mismatch here points at the compiled binary itself. A reply that
-takes longer than 5 seconds, a crash, or more than one reply line fails the same way, as
+`formal/Main.lean`, so a mismatch here points at the compiled binary itself. An oracle that
+does not finish within 30 seconds, plus a little for each request, a crash, or a wrong number of
+reply lines fails the same way, as
 in a model too slow to run compiled. The same stage sends `{"__bluffproof_probe__": null}`
 on each route and fails with `invalid-wire probe: expected a string error` when the reply
 is not `{"error":"<message>"}`. Check that the compiled `evaluate` answers each scenario
@@ -258,9 +416,8 @@ and `@slug(01-oracle-wire)` fail with `invalid feature slug`, while **`reserved 
 means a slug such as `oraclewire` or `01-example-check` maps to `OracleWire` or ends in `Check`.
 
 **`<repo>/formal/lakefile.lean overrides the generated <repo>/formal/lakefile.toml: Lake reads it first, so the oracle would not be the one Bluffproof generated. Remove it.`**
-With compiled features, the oracle must be the generated `bluffproof-oracle` built from
-`formal/Main.lean`. Delete `formal/lakefile.lean`, or move its settings into a project
-without compiled features.
+With Gherkin features, the oracle must be the generated `bluffproof-oracle` built from
+`formal/Main.lean`. Delete `formal/lakefile.lean`. `verify` rejects that file in every project.
 
 **`<repo>/formal/Main.lean calls Specs.Custom.evalWireJson, but no import chain through formal/Specs reaches Specs.Custom.`**
 `compile` keeps every custom route, even one it cannot trace, and `--check` then stops here.
@@ -308,21 +465,36 @@ it. Nothing is replaced. Find what writes in that directory and run `compile` ag
 The new files are in place. The listed backups are copies of the old files that `compile`
 could not delete, so it exits 1. Delete them once you have checked the outputs.
 
+**`tests is a symbolic link, and Bluffproof does not write through one because it can lead outside the project.`**
+A directory between the project root and a file that `init`, `compile`, `agents` or a hook writes is
+a link, also when it leads to another place in the same repository. Nothing was written. Replace the link
+with a real directory. For `.claude`, `.codex` or `.agents`, as in a monorepo whose packages share
+agent files, run `compile` or `init` with `--no-agents`, and run `bluffproof agents` where the real directory
+is. `compile --check` and `verify` read through such links, so files that are up to date keep
+passing.
+
 **`refusing symlinked specs directory <repo>/specs`** or **`refusing symlinked feature <repo>/specs/01-clamp.feature.md`.**
 Keep `specs/` and every feature file inside it as a regular directory and regular file in the
 repository, rather than a symbolic link. Both `compile` and `verify` require regular paths there.
 
+**``formal/Specs/Clamp.lean has no feature, and specs/02-limit.feature.md has its rules or scenarios but no module, so the feature looks renamed. ...``**
+The file name or `@slug` of a feature changed, so its module has a new name. Do not delete the
+old files, because they hold your model, proofs and parity adapter. Either keep the old name with
+the `@slug` tag the message shows, or run the commands it lists to move the files, then run
+`bluffproof compile`. The agent hooks do not let an agent move a generated module, so an agent
+uses the tag or asks you to run the commands.
+
 **``formal/Specs/Clamp.lean has generated Bluffproof markers without a matching feature in specs/. Delete formal/Specs/Clamp.lean, formal/Specs/ClampCheck.lean, and any generated parity test for Clamp under tests/, then run `bluffproof compile`.``**
-A compiled feature under `specs/` was deleted or given a new `@slug`, leaving its old
+A Gherkin feature under `specs/` was deleted or given a new `@slug`, leaving its old
 generated module behind. Remove the retired `formal/Specs/<Module>.lean`,
 `formal/Specs/<Module>Check.lean`, and generated parity test under `tests/`, then run
-`bluffproof compile` to prune `formal/Specs.lean` and `formal/Main.lean`. If no compiled
+`bluffproof compile` to prune `formal/Specs.lean` and `formal/Main.lean`. If no Gherkin
 features remain, `bluffproof compile` keeps a fallback `formal/Main.lean` so `lake build`
 continues to succeed.
 
 **`no selected parity suite covers feature "02-other"`.** In a run without `--suite`, or
 with both `--spec` and `--suite` set, when `[suites]` is configured in `.bluffproof.toml`,
-every selected compiled feature needs a suite without `spec` or a suite whose `spec` matches
+every selected Gherkin feature needs a suite without `spec` or a suite whose `spec` matches
 that feature's slug.
 
 **`refusing to overwrite existing feature <repo>/specs/01-clamp.feature.md.`** `init --from`
@@ -344,16 +516,28 @@ under another file name.
 ## Agent hooks
 
 These messages come from `bluffproof hook`, which the installed hooks run.
-[Coding agents](guides/agents.md) describes each event.
+[Agent hooks](reference/hooks.md) describes each event.
 
 **The agent asks ``Update the feature with human approval, then run `bluffproof compile`.``**
 The agent tried to change an existing `specs/*.feature.md` or `specs/*.feature` file.
 Claude Code asks you,
 Antigravity forces a prompt even for an action you allowed before, and Codex is denied.
-Approve it only when you agree with the change. To let an agent edit features for a whole
+Approve it only when you agree with the change. An agent that runs without a terminal, such as
+`claude -p`, cannot show the question, so the edit is refused: make it yourself. To let an agent edit features for a whole
 session, `export BLUFFPROOF_ALLOW_SPEC_EDIT=1` in the shell before you start the agent. The
 hook ignores the variable when the agent sets it inside its own command. Editing the
 feature yourself never involves the hook.
+
+**`Protected files changed without an approval that Bluffproof saw`.** A feature,
+`.bluffproof.toml` or a hook registration differs from the last state you approved in this
+session, usually because a script or build tool wrote it. If you made the change, or Git did
+when you switched branches or pulled, tell the agent to carry on. Otherwise look at
+`git diff` and have the agent restore the file. Each change is raised once.
+
+**`Bluffproof has no record of the protected files for this session`.** Something deleted or
+damaged `formal/.lake/bluffproof-guard/`, or the hooks were installed during the session.
+Review `git diff` for `specs/`, `.bluffproof.toml` and the hook settings. The hook has started
+a new record.
 
 **``Edit the feature and run `bluffproof compile` to update generated Lean. Edit the model and proofs outside the generated regions.``**
 The edit would change a `-- BEGIN GENERATED` block, rewrite the module without its markers,
@@ -380,6 +564,7 @@ subdirectory copies of the five hook files):
 - `target/debug/bluffproof` or `target/release/bluffproof`
 - `formal/.lake/bluffproof-verified.json`, `formal/.lake/bluffproof-sessions.json`,
   `formal/.lake/bluffproof-sessions.lock` or `formal/.lake/bluffproof-session.json`
+- anything in `formal/.lake/bluffproof-guard/`
 
 The third message means a git hook bypass: `git commit --no-verify` or `-n`,
 `git -c core.hooksPath=<path>`, or `git config core.hooksPath`. Those stay off limits to
@@ -409,7 +594,15 @@ dependency folders, `docs/`, files such as `README.md` and the agent files. It h
 file's execute bits, a symbolic link's target and the content it resolves to, and it walks a suite's `cwd` and a
 path-like `command[0]` from `.bluffproof.toml` when they lie outside the root. Run it again
 once the files are quiet.
-[The verification stamp](guides/agents.md#the-verification-stamp) lists the exclusions.
+[The verification stamp](reference/hooks.md#the-verification-stamp) lists the exclusions.
+
+**``Run `bluffproof verify` before stopping. Then tell the user that this hook cannot check whether the files are verified: ...``**
+The project is larger than what the hook reads in one go, or a file could not be read. The end of
+the message names the limit or the file. Move generated data to a directory that
+[the stamp skips](reference/hooks.md#the-verification-stamp), such as `target/`.
+
+**`warning: <link> leads to a place outside the project that is too large to track.`** `verify`
+passes, and the hook does not see a later change behind that link. Run `verify` again after one.
 
 **A Codex `apply_patch` edit was denied with exit code 2.** Codex hooks match
 `^(Bash|apply_patch)$`, so native patches go through `PreToolUse` like shell commands. The
@@ -459,30 +652,57 @@ The suite started the oracle process, or received only `{"error":"<message>"}` r
 evaluating a valid input against the model. Run a property test against the spec before
 exiting.
 
-**`suite needs at least 100 non-error oracle replies, found 3`.** A suite for hand-written
-Lean modules must get at least 100 non-error replies from the oracle, across all its
-requests. The starter test from `bluffproof init --name` sends 100 values and passes, so a
-smaller count means it was cut down or replaced by a smaller smoke test. Use a property test
-of 100 cases or more, as the [language guides](guides/typescript.md) show.
+**`spec "Clamp" needs at least 100 distinct inputs compared with the oracle, found 3`.** A
+suite for a hand-written spec must report at least 100 different inputs with the output of
+your implementation. For each input, append one line to the file that
+`BLUFFPROOF_PARITY_REPORT` names:
 
-**`spec "01-clamp" needs at least 1005 non-error oracle replies, found 1003`.** With a
-compiled feature, each suite that covers it needs one non-error reply per scenario row plus
-the generated inputs, counted only for requests whose `spec` is the full slug. `01-clamp`
-has number fields, so it generates 1,000 inputs and the minimum is 1,000 plus the scenario
-rows. A feature of only booleans, enums and objects of those, with at most 1,000
+```json
+{"spec":"01-clamp","input":{"value":15,"low":2,"high":10},"actual":{"result":10}}
+```
+
+- A count of 0 means that the test compares replies but does not report them. The starter
+  tests from `bluffproof init` and the [language guides](guides/typescript.md) show the few
+  lines to add.
+- A low count means that the test repeats inputs or stopped early. Inputs that the oracle
+  rejects do not count. Use a property test of 100 cases or more.
+- A suite without a `spec` key must reach the minimum for every selected spec. Give each spec
+  its own `[suites.<name>]` table with a `spec` key to split them.
+- A spec with fewer than 100 possible inputs cannot reach the minimum. Write it as a
+  [feature](guides/writing-a-spec.md), which `verify` compares on every combination.
+
+**`spec "Clamp" needs at least 100 non-error oracle replies, found 3`.** The same suite must
+also get at least 100 non-error replies through `BLUFFPROOF_ORACLE_BIN`.
+
+**`spec "01-clamp" needs at least 3113 non-error oracle replies, found 3103`.** With a
+compiled feature, each suite that covers it needs one non-error reply per scenario row,
+[guided or saved input](reference/evidence.md#which-inputs-are-compared) and generated input, counted
+only for requests whose `spec` is the full slug. `01-clamp` has number fields, so it generates 1,000
+inputs and the minimum is 1,000 plus 5 scenario rows and 2,108 guided inputs. A feature of only
+booleans, enums and objects of those, with at most 1,000
 combinations, generates each combination once: 128 combinations and 5 scenarios need 133
 replies. Requests to the
 `clamp` alias, wire rejections and generated inputs that the oracle rejects do not count.
 A generated parity test meets the minimum unless its loop was shortened or its generator
-was changed to produce invalid input. A hand-written suite in a project with compiled
+was changed to produce invalid input. A hand-written suite in a project with Gherkin
 features is held to the same minimum for every feature, or only for the one that its
 `spec` key in `.bluffproof.toml` names.
 
-**`spec "01-clamp" needs at least 1005 suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found 0`.**
+**`the typescript parity test of spec "01-clamp" did not finish, although the suite exited 0`.**
+The generated test wrote its first line and never its last one, so inputs were left out.
+Usually the code under test ended the process, for example with `process.exit(0)`, at the
+input that the message names. The same happens when the suite's command hides a failure, such
+as `npm test || true`, or stops the test early.
+
+**`the rust parity test of spec "01-clamp" wrote no start record for its final record or its comparisons`.**
+The generated test is older than this version of Bluffproof, so run `bluffproof compile`. In a
+hand-written test, leave `harness` out of the lines.
+
+**`spec "01-clamp" needs at least 3113 suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found 0`.**
 The oracle answered, but no test reported its comparisons. The generated parity test
 appends one line per comparison, `{"spec":"01-clamp","input":<input>,"actual":<actual>}`,
-to the file in `BLUFFPROOF_PARITY_REPORT`, and `verify` counts a line only when it matches a
-recorded oracle reply for the same input. A hand-written suite for a compiled feature has to
+to the file in `BLUFFPROOF_PARITY_REPORT`, and `verify` counts a line only when the oracle
+answered the same input during the suite and gives the same output again. A hand-written suite for a Gherkin feature has to
 write the same lines. A count of 0 also appears when the `BEGIN GENERATED PARITY TESTS`
 block was replaced by a test that never records a comparison.
 
@@ -491,23 +711,38 @@ Related failures from the same check:
 | Message | Cause |
 |---|---|
 | `BLUFFPROOF_PARITY_REPORT has no matching oracle reply for spec "01-clamp", input <input>` | A line names an input that the oracle never answered, or more lines than replies name it |
-| `spec "01-clamp" disagrees with the compiled oracle` | A line's `actual` differs from the oracle's reply. The `counterexample input:`, `expected:` and `actual:` lines follow. |
+| `spec "01-clamp" disagrees with the compiled oracle` | A line's `actual` differs from the oracle's answer. The test's own assertions or exit status do not matter. The `counterexample input:`, `expected:` and `actual:` lines follow. |
 | `spec "01-clamp" is missing the implementation comparison for scenario "<title>"` | No matching line covers that scenario row's input |
-| `spec "01-clamp" needs at least 16 distinct parity inputs, found 1` | The comparisons repeat too few inputs. Sampled schemas need 16, or fewer when the schema itself has fewer. A boolean and enum schema of at most 1,000 combinations needs every combination, so a repeated input cannot hide a missing cell. |
-| `invalid BLUFFPROOF_PARITY_REPORT line 3: <error>` | A line is not a JSON object with exactly `spec`, `input` and `actual` |
+| `spec "01-clamp" needs at least 200 distinct parity inputs, found 1` | The comparisons repeat too few inputs. Sampled schemas need 200, or fewer when the schema allows fewer than 400. A boolean and enum schema of at most 1,000 combinations needs every combination, plus one more comparison for each scenario, so repeating one input cannot hide a missing cell. |
+| `invalid BLUFFPROOF_PARITY_REPORT line 3: <error>` | A line is not a JSON object with `spec`, `input` and `actual`, and optionally `harness`. Tests that run in parallel must write each line in one call. |
+| `spec "01-clamp" has no comparison for the guided input <input>` | The parity test is older than this version of Bluffproof, so run `bluffproof compile`. A hand-written suite must compare every input in the file `BLUFFPROOF_PARITY_INPUTS` names. |
+| `tests/01_clamp_oracle.rs is a generated parity test, but no suite ran it` | `[suites]` has no suite for that language, or its command skips the test. Add one, or delete the test if the project has no implementation in that language. |
+| `specs/corpus/01-clamp.jsonl line 3 is not an input of this feature` | The feature's fields changed after the input was saved, or the line was edited. Correct or remove that line. |
+| `oracle reply log <name>, line 3: <error>` | The program behind `BLUFFPROOF_ORACLE_BIN` printed a line that is not JSON |
+| `the logged oracle reply for spec "01-clamp" is not what the oracle answers` | The recorded reply differs from the answer `verify` got itself. The suite wrote to the recording, or the oracle does not always give the same answer. |
+| `the oracle <path> changed while the suites ran, so its answers cannot be trusted` | A suite rebuilt or replaced the oracle. Keep suites from running `lake build` or writing to `formal/.lake`. |
+| `asking the oracle again for the inputs the suite reported: <error>` | The oracle crashed or ran out of time on a reported input. The message names the first request without a reply. |
 
 **``tests/01_clamp.oracle.test.ts uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``**
-The code between the two generated blocks of the parity test still names `SCENARIOS`,
+The code outside the two generated blocks of the parity test still names `SCENARIOS`,
 usually because the scaffolded `evaluate` adapter was never connected to your code.
-`verify` checks this before it starts any suite, whenever it runs suites for a compiled
+`verify` checks this before it starts any suite, whenever it runs suites for a Gherkin
 feature. `compile --check` and `verify --proof-only` do not. Replace the adapter with a
 call to your implementation, as in
-[Getting started](getting-started.md#6-connect-the-parity-test).
+the [tutorial](getting-started.md#5-connect-your-code).
+
+**``tests/01_clamp.oracle.test.ts uses the oracle outside the generated blocks, so evaluate could return the model's own answer. …``**
+Your part of the file names `Oracle` or `ORACLE_BIN`. Call only the production implementation
+there, and move other tests that ask the oracle to a file of their own.
+
+**The actual value ends in `(evaluate must return plain objects and arrays, without undefined fields or -0)`.**
+In TypeScript, `evaluate` returned a value that prints like the expected JSON but is not equal
+to it: a class instance, a field set to `undefined`, or `-0`. Build a plain object in the
+adapter.
 
 **``the Lake configuration declares no `bluffproof-oracle` or `spec-oracle` executable``.**
-The effective Lake configuration needs a `[[lean_exe]]` named `bluffproof-oracle`, or the
-older `spec-oracle`. Lake reads `formal/lakefile.lean` before `formal/lakefile.toml`, and so
-do `verify` and `doctor`. `bluffproof doctor` prints the same message after `Oracle:`.
+`formal/lakefile.toml` needs a `[[lean_exe]]` named `bluffproof-oracle`, or the
+older `spec-oracle`. `bluffproof doctor` prints the same message after `Oracle:`.
 
 **``the root module `Runner.Start` of the `bluffproof-oracle` executable has no source file at formal/Runner/Start.lean``**,
 or **``cannot resolve the `bluffproof-oracle` executable: `../src` leaves the Lake package directory``.** `verify` resolves the oracle's
@@ -517,12 +752,11 @@ inside `formal/`.
 
 **`` `lake build bluffproof-oracle` succeeded but its artifact <path> does not exist``.**
 `verify` runs the binary Lake wrote for the oracle target in this run, at
-`<buildDir>/<binDir>/<exeName>`. A `buildDir`, `binDir` or `exeName` that Lake reads from a
-place `verify` cannot see, such as a computed value in `lakefile.lean`, ends here.
+`<buildDir>/<binDir>/<exeName>`. Check those settings in `formal/lakefile.toml`.
 
 **`suite "sample" targets spec "Alpha", but no oracle route can be credited to a spec:`**
-followed by a reason. Classic parity counts a reply for a spec only when the route that
-produced it is proven to evaluate that spec. The reasons are:
+followed by a reason. For a hand-written spec, a reply counts only when the route that
+produced it leads to the `evalWireJson` of that spec. The reasons are:
 
 - ``no route table is reachable from `main` in formal/Main.lean``: no declaration that
   `main` calls holds a `match` on string routes.
@@ -594,9 +828,8 @@ helper, even one that only forwards to `Specs.<Module>.evalWireJson`, a local `l
 arm. Without `--spec`, a suite with no `spec` key counts only replies on proven routes.
 
 **`suite "sample" targets spec "Alpha" (Alpha), which has no oracle route proven to evaluate it in formal/Main.lean`.**
-No route is proven to reach that module. Under `--spec`, a suite without a `spec` key needs
-100 replies on proven routes for each selected classic module, and fails the same way when
-one has none.
+No route is proven to reach that module. A suite without a `spec` key needs evidence on proven
+routes for each selected hand-written spec, and fails the same way when one has none.
 
 **`BLUFFPROOF_ORACLE_BIN does not exist: <path>`.** The variable is set in your
 environment and points at a missing file. Unset it, and `verify` uses the Lake build
@@ -610,10 +843,14 @@ JSON field `oracleOverride`. When the note adds
 the stamp has `"complete": false` and the Stop hook does not accept it. Unset the variable
 for a complete run.
 
-**`cannot read the effective Lake configuration in formal/ (Lake reads lakefile.lean before lakefile.toml):`**
-followed by `reading formal/lakefile.toml: <error>`, `invalid formal/lakefile.toml: <error>`
-or `` `lake translate-config toml` failed (exit status: 1): `` and Lake's own output. Fix the
-lakefile at the position Lake names.
+**`BLUFFPROOF_ORACLE_BIN=<path> does not match the oracle this run built, <path>, so parity with it says nothing about the proven model`.**
+Under `--require-suites` or `require_suites = true`, `verify` accepts only the oracle it built.
+Unset the variable the message names. The usual cause is a value left over from running a test
+by hand.
+
+**`cannot read the effective Lake configuration in formal/: reading formal/lakefile.toml: <error>`**
+or **`invalid formal/lakefile.toml: <error>`.** Create the file or fix the TOML at the position
+the error names.
 
 **``the `bluffproof-oracle` and `worker` executables share the executable name `bluffproof-oracle`, so parity cannot tell which one Lake wrote to `bluffproof-oracle`. Give each a distinct `exeName`.``**
 Two `[[lean_exe]]` targets build to the same file. Give the other one its own `exeName`.
@@ -655,7 +892,7 @@ dispatch arm for the slug. `bluffproof init` prints the arm to add when `Main.le
 already existed.
 
 **Every generated case comes back as `{"error":"<message>"}`.** The generator produces values the
-[wire protocol](reference/wire-protocol.md) rejects: floats, negative numbers, integers
+[wire protocol](reference/wire-protocol.md) rejects: floats, negative numbers in a field without `@int`, integers
 above `9007199254740991`, or keys the spec does not list. The error text names the field.
 
 **The test hangs on the first oracle call.** The harness wrote a request without a
@@ -665,9 +902,23 @@ The oracle reads a whole line before it replies.
 **The failure shows no counterexample.** The report found no expected and actual lines in
 the suite output. Put the oracle value on the expected side of the assertion, or print a
 one-line JSON object with `expected` and `actual` keys. See
-[Failure evidence](explanation/how-it-works.md#failure-evidence).
+[Parity evidence](reference/evidence.md#how-the-report-finds-a-counterexample).
+
+**The report shows only part of the log.** A failed `verify` prints less than 16 KB. The line
+`Full log:`, or `logPath` in the JSON report, names the file with everything the failed stage
+printed, `formal/.lake/bluffproof/last-failure.log`.
 
 ## Configuration and flags
+
+**`Proof cache: <reason>` in a passing report.** A cache entry was ignored, or the result was not
+stored, and the proofs were checked as usual. `another build of bluffproof made it` is normal after
+an update. `other users can write to <path>` needs `chmod go-w`. `the oracle in the build directory
+is not the one that was built with the cached proofs` means that something other than this project's
+last passing run wrote `formal/.lake`: if you do not know what, run `verify --fresh`.
+
+**`--save-proofs saved nothing: <reason>`.** The directory is inside the project or cannot be
+written, the proofs have no key, or a file changed during the run. Commit
+`formal/lake-manifest.json` if Lake wrote it.
 
 **`refusing to write report output to verification input <path>`.** `--output`,
 `--json-output` or `--github-output` names a file that `verify` fingerprints or protects,
@@ -705,6 +956,10 @@ also rewrites any `--output` or `--json-output` report and the `--github-output`
 had already written, so they show the failure too. Remove whatever sits at that path, or
 make `formal/.lake/` writable, and run `verify` again.
 
+**`it is a symbolic link. Replace it with a regular file`** for `.bluffproof.toml` or a `--config` file.
+An error in the file quotes the line it is about, which must not be a line of a file somewhere else
+on the machine. Copy the file, or pass the path of the real one to `--config`.
+
 **`--proof-only conflicts with --require-suites`.** Pick one. `require_suites = true` in
 `.bluffproof.toml` does not conflict: `--proof-only` skips suites and ignores it.
 
@@ -715,7 +970,7 @@ make `formal/.lake/` writable, and run `verify` again.
 table keys in `.bluffproof.toml` and are case-sensitive.
 
 **`invalid config <path>: TOML parse error at line 1, column 1`**, followed by
-``unknown field `requires_suites`, expected one of `require_suites`, `suites`, `hook` ``. Unknown keys
+``unknown field `requires_suites`, expected one of `require_suites`, `max_parallel_suites`, `inputs`, `suites`, `hook`, `openspec`, `protect` ``. Unknown keys
 are rejected so that a typo does not silently disable a setting. [Configuration](reference/config.md) lists every key.
 The top-level key is `require_suites`, with an underscore. The Action input is
 `require-suites`, with a hyphen.
@@ -734,26 +989,3 @@ summary either way.
 
 **`Bluffproof requires formal/lean-toolchain in the working directory to verify Lean proofs.`**
 Set `working-directory` to the directory that contains `formal/`.
-
-## Known limitations
-
-Each item below is a known gap that this release does not fix.
-
-### Agent hooks
-
-- `bash -c "$X"` and `eval "$X"`, whose code the hook cannot see, are allowed unless the
-  command could reach a protected file, and then they ask.
-
-### Oracle Parity
-
-- `BLUFFPROOF_ORACLE_BIN` and `LEAN_ORACLE_BIN` overrides are not checked against the
-  sources that built them. `verify` warns, marks the report with `oracleOverride`, and
-  writes a complete stamp only when the override's bytes match the oracle it built.
-- Custom helper dispatch is not credited, by design. Only the generated
-  `Specs.<Module>.evalWireJson inputJson` arm counts.
-
-### Compile transactions
-
-- On Windows, a regenerated file loses its alternate data streams, and the Windows build is
-  compile-checked but not tested, since no release targets Windows.
-
