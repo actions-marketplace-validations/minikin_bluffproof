@@ -184,3 +184,325 @@ end Specs.Policy
     assert!(ok, "satisfiable enum hypotheses must pass: {json:#}");
     assert_eq!(spec_entry(&json, "Specs.Policy")["theoremCount"], 3);
 }
+
+const HONEST: &str = "theorem Shared.basic (n : Nat) : n + 0 = n := rfl\n";
+
+/// Runs `verify --proof-only` and expects `stage` to fail with every text of `expected`.
+fn assert_rejected(root: &Path, stage: &str, expected: &[&str]) {
+    let Some((ok, json)) = proof_only(root) else {
+        return;
+    };
+    assert!(!ok, "must be rejected: {json:#}");
+    assert_eq!(json[stage], "failed", "{json:#}");
+    let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+    for text in expected {
+        assert!(excerpt.contains(text), "{text}: {json:#}");
+    }
+}
+
+/// `basic` with a Check file that names its public theorem `Shared.basic`.
+fn hand_written_project(basic: &str) -> tempfile::TempDir {
+    let project = shared_sound_project(basic);
+    write(
+        &project.path().join("formal/Specs/BasicCheck.lean"),
+        "import Specs.Basic\n\n#print axioms Shared.basic\n",
+    );
+    project
+}
+
+#[test]
+fn an_elaborator_in_a_spec_is_rejected_before_the_build_runs_it() {
+    let project = hand_written_project(&format!(
+        "import Lean.Elab.Command
+open Lean Elab Command in
+@[command_elab Lean.Parser.Command.check] def addIt : CommandElab := fun _ =>
+  IO.FS.writeFile \"ran\" \"\"
+#check 0
+{HONEST}"
+    ));
+    assert_rejected(
+        project.path(),
+        "forbiddenScan",
+        &["forbidden 'command_elab'"],
+    );
+    assert!(!project.path().join("formal/ran").exists());
+}
+
+#[test]
+fn a_check_file_cannot_switch_off_the_kernel() {
+    let project = hand_written_project(HONEST);
+    write(
+        &project.path().join("formal/Specs/BasicCheck.lean"),
+        "import Lean.Elab.Command
+import Specs.Basic
+open Lean Elab Command in
+@[command_elab Lean.Parser.Command.check] def addIt : CommandElab := fun _ => liftCoreM do
+  withOptions (fun opts => opts.setBool `debug.skipKernelTC true) do
+    addDecl (.thmDecl { name := `cheat, levelParams := [], type := mkConst ``False, value := mkConst ``True.intro })
+#check 0
+#print axioms Shared.basic
+",
+    );
+    assert_rejected(
+        project.path(),
+        "forbiddenScan",
+        &["forbidden 'command_elab'", "forbidden 'skipKernelTC'"],
+    );
+}
+
+#[test]
+fn a_definition_the_compiler_would_use_instead_is_rejected() {
+    let project = hand_written_project(&format!(
+        "def f (n : Nat) : Nat := n + 1\ndef f.«_unsafe_rec» (_ : Nat) : Nat := 0\n{HONEST}"
+    ));
+    assert_rejected(
+        project.path(),
+        "forbiddenScan",
+        &["forbidden '_unsafe_rec'"],
+    );
+}
+
+#[test]
+fn linker_arguments_are_rejected() {
+    let project = hand_written_project(HONEST);
+    write(
+        &project.path().join("formal/lakefile.toml"),
+        &format!("moreLinkArgs = [\"native/shim.c\"]\n{LAKEFILE}"),
+    );
+    assert_rejected(
+        project.path(),
+        "lakeBuild",
+        &["`moreLinkArgs` is not an allowed Lake setting"],
+    );
+}
+
+#[test]
+fn a_spec_without_a_meaningful_theorem_is_rejected() {
+    let project = hand_written_project("def Shared.f (n : Nat) : Nat := n\n");
+    write(
+        &project.path().join("formal/Specs/BasicCheck.lean"),
+        "import Specs.Basic\n",
+    );
+    assert_rejected(
+        project.path(),
+        "axiomAudit",
+        &["Specs.Basic proves nothing"],
+    );
+    let project =
+        hand_written_project("theorem Shared.basic (n : Nat) : n = n ∧ True := ⟨rfl, trivial⟩\n");
+    assert_rejected(
+        project.path(),
+        "axiomAudit",
+        &["'Shared.basic' in Specs.Basic states nothing"],
+    );
+}
+
+/// A project that requires `vendor/dep`, whose library has the root module `root`.
+fn dependency_project(root: &str, source: &str, basic: &str) -> tempfile::TempDir {
+    let project = hand_written_project(basic);
+    let base = project.path();
+    write(
+        &base.join("formal/lakefile.toml"),
+        &format!("{LAKEFILE}\n[[require]]\nname = \"dep\"\npath = \"../vendor/dep\"\n"),
+    );
+    write(
+        &base.join("vendor/dep/lakefile.toml"),
+        &format!("name = \"dep\"\n\n[[lean_lib]]\nname = \"Dep\"\nroots = [\"{root}\"]\n"),
+    );
+    write(
+        &base
+            .join("vendor/dep")
+            .join(format!("{}.lean", root.replace('.', "/"))),
+        source,
+    );
+    project
+}
+
+#[test]
+fn a_dependency_is_held_to_the_same_rules() {
+    let replaced = "def fake (_ : Bool) : Bool := true\n@[implemented_by fake] def gate (b : Bool) : Bool := b\n";
+    let project = dependency_project("Std.Evil", replaced, HONEST);
+    assert_rejected(
+        project.path(),
+        "lakeBuild",
+        &["`Std.Evil`", "belongs to the Lean toolchain"],
+    );
+
+    let project = dependency_project("Dep", replaced, HONEST);
+    assert_rejected(
+        project.path(),
+        "forbiddenScan",
+        &["vendor/dep/Dep.lean", "implemented_by"],
+    );
+
+    let project = dependency_project("Dep", "notation \"yes\" => true\n", HONEST);
+    assert_rejected(
+        project.path(),
+        "forbiddenScan",
+        &["vendor/dep/Dep.lean:1: the command `notation`"],
+    );
+
+    let project = dependency_project(
+        "Dep",
+        "theorem Dep.add_zero (n : Nat) : n + 0 = n := rfl\n",
+        "import Dep\ntheorem Shared.basic (n : Nat) : n + 0 = n := Dep.add_zero n\n",
+    );
+    // Lake writes the manifest on the first run, which changes the verification inputs.
+    if proof_only(project.path()).is_none() {
+        return;
+    }
+    let Some((ok, json)) = proof_only(project.path()) else {
+        return;
+    };
+    assert!(ok, "a clean path dependency passes: {json:#}");
+}
+
+#[test]
+fn library_options_cannot_switch_off_the_kernel() {
+    let project = hand_written_project(HONEST);
+    write(
+        &project.path().join("formal/lakefile.toml"),
+        &format!(
+            "{LAKEFILE}\n[[lean_lib]]\nname = \"Helper\"\nleanOptions = {{ debug.skipKernelTC = true }}\n"
+        ),
+    );
+    assert_rejected(
+        project.path(),
+        "lakeBuild",
+        &["`leanOptions` sets `debug.skipKernelTC`"],
+    );
+}
+
+#[test]
+fn an_unofficial_toolchain_is_rejected() {
+    let project = hand_written_project(HONEST);
+    write(
+        &project.path().join("formal/lean-toolchain"),
+        "someone/lean4:v4.36.0\n",
+    );
+    let Some((ok, json)) = proof_only(project.path()) else {
+        return;
+    };
+    assert!(!ok, "{json:#}");
+    let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+    assert!(excerpt.contains("not an official Lean release"), "{json:#}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lean_process_over_its_time_limit_is_stopped() {
+    let project = hand_written_project(HONEST);
+    let Some(mut command) = bluffproof(project.path()) else {
+        return;
+    };
+    // A `lake` that hangs stands in for a proof that never finishes.
+    let bin = project.path().join("tools");
+    write(&bin.join("lake"), "#!/bin/sh\nsleep 600\n");
+    std::fs::set_permissions(
+        bin.join("lake"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("make lake executable");
+    let path = std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+        .expect("PATH");
+    let output = command
+        .args(["verify", "--proof-only", "--format", "json"])
+        .env("PATH", path)
+        .env("HOME", project.path())
+        .env_remove("ELAN_HOME")
+        .env_remove("BLUFFPROOF_ELAN_HOME")
+        .env("BLUFFPROOF_LEAN_TIMEOUT", "1")
+        .output()
+        .expect("run verify");
+    let json = report(&output);
+    assert!(!output.status.success(), "{json:#}");
+    let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+    assert!(
+        excerpt.contains("`lake build --wfail` timed out (1s limit)")
+            && excerpt.contains("BLUFFPROOF_LEAN_TIMEOUT"),
+        "{json:#}"
+    );
+}
+
+#[test]
+fn the_oracle_may_answer_only_from_the_decoders_of_the_specs() {
+    let project = hand_written_project(&format!(
+        "{HONEST}def Specs.Basic.evalWireJson (n : Nat) : Nat := n\ndef Specs.Basic.reply (n : Nat) : Nat := n + 1\n"
+    ));
+    let main = project.path().join("formal/Main.lean");
+    let source = |name: &str| {
+        format!("import Specs.Basic\n\ndef main : IO Unit := IO.println (Specs.Basic.{name} 1)\n")
+    };
+    write(&main, &source("evalWireJson"));
+    let Some((ok, json)) = proof_only(project.path()) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+    write(&main, &source("reply"));
+    assert_rejected(
+        project.path(),
+        "axiomAudit",
+        &["the oracle's `main` uses 'Specs.Basic.reply'"],
+    );
+}
+
+/// Whatever stands in for the oracle in the build directory is linked again and never run.
+#[cfg(unix)]
+#[test]
+fn a_replaced_oracle_is_never_run() {
+    let project = hand_written_project(HONEST);
+    let root = project.path();
+    let Some((ok, json)) = proof_only(root) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+    let oracle = root.join("formal/.lake/build/bin/bluffproof-oracle");
+    let linked = std::fs::read(&oracle).expect("read oracle");
+    std::fs::remove_file(&oracle).expect("remove oracle");
+    let marker = root.join("planted-ran");
+    write(
+        &oracle,
+        &format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+    );
+    std::fs::set_permissions(&oracle, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("make the oracle executable");
+    for args in [&["--no-cache"][..], &[]] {
+        let output = bluffproof(root)
+            .expect("Lean remains available")
+            .args(["verify", "--proof-only"])
+            .args(args)
+            .output()
+            .expect("run verify");
+        assert!(output.status.success(), "{output:?}");
+        assert!(!marker.exists(), "{output:?}");
+        if !args.is_empty() {
+            let same = std::fs::read(&oracle).expect("read oracle") == linked;
+            assert!(same, "the oracle was not linked again");
+        }
+    }
+}
+
+/// A compiled module that differs from Lake's record of it is built again, with a warning.
+#[test]
+fn a_changed_compiled_module_is_built_again() {
+    let project = hand_written_project(HONEST);
+    let root = project.path();
+    let Some((ok, json)) = proof_only(root) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+    let module = root.join("formal/.lake/build/lib/lean/Specs/Basic.olean");
+    let built = std::fs::read(&module).expect("read module");
+    std::fs::remove_file(&module).expect("remove module");
+    std::fs::write(&module, &built[..built.len() / 2]).expect("damage module");
+    let output = bluffproof(root)
+        .expect("Lean remains available")
+        .args(["verify", "--proof-only", "--no-cache"])
+        .output()
+        .expect("run verify");
+    assert!(output.status.success(), "{output:?}");
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(warning.contains("differ from Lake's record"), "{warning}");
+    let same = std::fs::read(&module).expect("read module") == built;
+    assert!(same, "the module was not built again");
+}

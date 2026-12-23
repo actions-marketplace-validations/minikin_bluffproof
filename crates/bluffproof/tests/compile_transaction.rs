@@ -68,7 +68,7 @@ fn a_utf16_typescript_harness_is_refused_before_renumbering() {
     renumber(root);
 
     let refused = run(root, &["compile", "--no-agents"]);
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(refused.status.code(), Some(10), "{refused:?}");
     assert!(error(&refused).contains("UTF-16LE"), "{}", error(&refused));
     assert_eq!(fs::read(&old).expect("old harness"), wide);
     assert!(!root.join("tests/02_example.oracle.test.ts").exists());
@@ -122,6 +122,8 @@ fn a_retired_harness_above_the_file_size_limit_fails_before_the_first_write() {
             "_",
             env!("CARGO_BIN_EXE_bluffproof"),
         ])
+        // The limit would cut off the profile of a coverage build.
+        .env("LLVM_PROFILE_FILE", "/dev/null")
         .output()
         .expect("run limited compile");
     assert_eq!(limited.status.code(), Some(1), "{limited:?}");

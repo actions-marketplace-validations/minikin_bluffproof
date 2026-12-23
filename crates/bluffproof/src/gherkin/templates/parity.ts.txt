@@ -1,25 +1,29 @@
 // BEGIN GENERATED PARITY HARNESS
-import { appendFileSync } from 'node:fs';
+import { @fs_imports@ } from 'node:fs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createInterface } from 'node:readline';
+@crypto_import@import { createInterface } from 'node:readline';
+import { inspect } from 'node:util';
 @imports@
 
-type Json = boolean | number | string | Json[] | { [key: string]: Json };
-type Shape = 'Nat' | 'Bool' | 'String' | [Shape] | { [key: string]: Shape } | { $enum: string[] };
-
+@no-option@type Json = boolean | number | string | Json[] | { [key: string]: Json };
+@option@type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+@no-int@type Shape = 'Nat' | 'Bool' | 'String' | [Shape] | { [key: string]: Shape } | { $enum: string[] };
+@int@type Shape = 'Nat' | 'Int' | 'Bool' | 'String' | [Shape] | { [key: string]: Shape } | { $enum: string[] };
+@guide_type@
 const SLUG = '@slug@';
 const SCHEMA: Shape = @schema@;
-@cells@const SCENARIOS: [Json, Json][] = @scenarios@;
+@cells@@guide@const SCENARIOS: [Json, Json][] = @scenarios@;
 const INVALID_INPUTS: string[] = @invalid@;
-const MAX_SAFE_INT = Number.MAX_SAFE_INTEGER;
-const TIMEOUT_MS = 5000;
+@max_safe@const TIMEOUT_MS = 30_000;
 
 @generator@
 function validate(value: Json): void {
-  if (typeof value === 'number') assert(Number.isSafeInteger(value) && value >= 0);
-  else if (typeof value === 'object') {
-    assert(value !== null);
+@no-int@  if (typeof value === 'number') assert(Number.isSafeInteger(value) && value >= 0);
+@int@  if (typeof value === 'number') assert(Number.isSafeInteger(value));
+@no-option@  else if (typeof value === 'object') {
+@no-option@    assert(value !== null);
+@option@  else if (typeof value === 'object' && value !== null) {
     for (const field of Object.values(value)) validate(field);
   }
 }
@@ -58,8 +62,10 @@ class Oracle {
   }
 
   async query(input: string): Promise<Json> {
+    // The oracle reads a literal U+FFFD as a sign of invalid UTF-8.
+    const escaped = input.replaceAll('\uFFFD', '\\ufffd');
     const write = new Promise<void>((resolve, reject) => {
-      this.child.stdin.write(`{"spec":"${SLUG}","input":${input}}\n`, (err) => {
+      this.child.stdin.write(`{"spec":"${SLUG}","input":${escaped}}\n`, (err) => {
         if (err) reject(err);
         else resolve();
       });
@@ -78,7 +84,7 @@ class Oracle {
     this.child.stdin.end();
     const [eof, code] = await withDeadline(
       Promise.all([this.replies.next(), this.exit]),
-      'oracle did not exit within 5 seconds of closing stdin',
+      'oracle did not exit within 30 seconds of closing stdin',
     );
     assert(eof.done, 'unexpected oracle output after closing stdin');
     assert.equal(code, 0, 'oracle exited unsuccessfully');
@@ -100,59 +106,130 @@ function evaluate(input: Json): Json {
 }
 
 // BEGIN GENERATED PARITY TESTS
-function assertParity(input: string, actual: Json, expected: Json): void {
-  assert.deepEqual(actual, expected, [
-    `counterexample input: ${input}`,
-    `expected: ${JSON.stringify(expected)}`,
-    `actual: ${JSON.stringify(actual)}`,
-  ].join('\n'));
-}
-
 function canonicalize(value: Json): Json {
   if (Array.isArray(value)) return value.map(canonicalize);
-  if (typeof value !== 'object') return value;
+@no-option@  if (typeof value !== 'object') return value;
+@option@  if (typeof value !== 'object' || value === null) return value;
   return Object.fromEntries(
     Object.keys(value).sort().map(key => [key, canonicalize(value[key]!)]),
   );
 }
 
+/** `actual` as JSON, or as Node shows it when JSON hides how it differs from `expected`. */
+function shown(actual: Json, expected: Json): string {
+  let hidden = 'which is not JSON';
+  try {
+    if (JSON.stringify(canonicalize(actual)) !== JSON.stringify(canonicalize(expected))) {
+      return String(JSON.stringify(actual));
+    }
+    hidden = 'evaluate must return plain objects and arrays, without undefined fields or -0';
+  } catch {
+    // A BigInt or a cycle has no JSON.
+  }
+  const all = { depth: null, maxArrayLength: null, maxStringLength: null };
+  return `${inspect(actual, { ...all, breakLength: Infinity, compact: true })} (${hidden})`;
+}
+
+function assertParity(input: string, actual: Json, expected: Json): void {
+  try {
+    assert.deepEqual(actual, expected);
+  } catch {
+    throw new Error([
+      `counterexample input: ${input}`,
+      `expected: ${JSON.stringify(expected)}`,
+      `actual: ${shown(actual, expected)}`,
+    ].join('\n'));
+  }
+}
+
+@int@/**
+@int@ * `value` with 0 for every -0. JSON and Lean have one zero, while a JavaScript expression such as
+@int@ * `-amount` or `Math.round(-0.4)` can give the other. Nothing else about the value changes.
+@int@ */
+@int@function withOneZero(value: Json): Json {
+@int@  if (value === 0) return 0;
+@int@  if (typeof value !== 'object' || value === null) return value;
+@int@  const array = Array.isArray(value);
+@int@  if (!array && Object.getPrototypeOf(value) !== Object.prototype) return value;
+@int@  const changed = Object.entries(value)
+@int@    .map(([key, old]) => ({ key, old, next: withOneZero(old) }))
+@int@    .filter(({ old, next }) => !Object.is(old, next));
+@int@  if (changed.length === 0) return value;
+@int@  const copy = (array ? [...value] : { ...value }) as { [key: string]: Json };
+@int@  for (const { key, next } of changed) copy[key] = next;
+@int@  return copy;
+@int@}
+@int@
 test('matches Lean oracle', async () => {
   const binary = process.env.BLUFFPROOF_ORACLE_BIN;
   if (!binary) return;
   const oracle = new Oracle(binary);
   const report = process.env.BLUFFPROOF_PARITY_REPORT;
-  function recordComparison(raw: string, actual: Json): void {
+  const run = process.env.BLUFFPROOF_PARITY_RUN;
+  let comparisons = 0;
+  function writeReport(row: { [key: string]: Json }): void {
     if (report) {
-      const row = canonicalize({ spec: SLUG, input: JSON.parse(raw) as Json, actual });
-      appendFileSync(report, JSON.stringify(row) + '\n');
+      const line = canonicalize({ spec: SLUG, harness: 'typescript', ...row });
+      appendFileSync(report, JSON.stringify(line) + '\n');
     }
   }
-  async function compare(input: Json): Promise<void> {
-    const raw = JSON.stringify(input);
-    const actual = evaluate(input);
-    assertParity(raw, actual, await oracle.query(raw));
-    recordComparison(raw, actual);
+  /** Compares evaluate with `expected`, and returns a message when they disagree. */
+  function difference(raw: string, expected: Json, record: boolean): string | undefined {
+    // evaluate gets its own copy, so a change it makes to its input cannot reach the comparison.
+    const given = JSON.parse(raw) as Json;
+    let actual: Json;
+    try {
+@no-int@      actual = evaluate(given);
+@int@      actual = withOneZero(evaluate(given));
+    } catch (error) {
+      const cause = `threw ${String(error)}`;
+      return `counterexample input: ${raw}\nexpected: ${JSON.stringify(expected)}\nactual: ${cause}`;
+    }
+    try {
+      assertParity(raw, actual, expected);
+    } catch (error) {
+      let { message } = error as Error;
+      const all = { depth: null, maxArrayLength: null, maxStringLength: null };
+      if (inspect(given, all) !== inspect(JSON.parse(raw), all)) {
+        message += '\nnote: evaluate changed the input it was given';
+      }
+      return message;
+    }
+    if (record) {
+      writeReport({ input: JSON.parse(raw) as Json, actual });
+      comparisons++;
+    }
+    return undefined;
   }
-  try {
+  /** Compares evaluate with the oracle, and returns a message when they disagree. */
+  async function mismatch(input: Json, record = false): Promise<string | undefined> {
+    const raw = JSON.stringify(input);
+    return difference(raw, await oracle.query(raw), record);
+  }
+@runner@  try {
+    // The last record says that every comparison was made, so code that ends the process early
+    // cannot pass.
+    if (run) writeReport({ run, event: 'started' });
     for (const [input, expected] of SCENARIOS) {
       const raw = JSON.stringify(input);
       assertParity(raw, await oracle.query(raw), expected);
-      const actual = evaluate(input);
-      assertParity(raw, actual, expected);
-      recordComparison(raw, actual);
+      const message = difference(raw, expected, true);
+      if (message) throw new Error(message);
     }
 @random_test@
     for (const input of INVALID_INPUTS) {
       const result = await oracle.query(input);
-      if (typeof result !== 'object' || !('error' in result) ||
+@no-option@      if (typeof result !== 'object' || !('error' in result) ||
+@option@      if (typeof result !== 'object' || result === null || !('error' in result) ||
           typeof result.error !== 'string' || Object.keys(result).length !== 1) {
         assertParity(input, result, { error: '<wire rejection>' });
       }
     }
     await oracle.finish();
+    if (run) writeReport({ run, event: 'finished', comparisons });
   } catch (error) {
     await oracle.abort();
     throw error;
   }
-});
+}@timeout@);
 // END GENERATED PARITY TESTS

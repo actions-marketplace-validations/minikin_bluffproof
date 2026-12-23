@@ -1,90 +1,46 @@
+// First, because its macros apply to the modules after it.
+#[macro_use]
+mod output;
+
 mod agents;
+mod approved;
+mod build_config;
 mod config;
+mod diagnostics;
+mod digest;
 mod gherkin;
+mod help;
+mod history;
+mod lake_policy;
 mod lean_audit;
+mod plan;
+mod project_fs;
+mod proof_cache;
+mod proof_key;
 mod report;
+mod repository;
+mod spec_diff;
 mod verify;
 
 use std::env;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use agents::AgentsOptions;
+use approved::{ApprovedOptions, Format, run_check_approved};
 use gherkin::compiler::{CompileOptions, init_bdd, run_compile};
+use plan::{PlanOptions, plan_error, run_plan};
+use proof_cache::CacheOptions;
 use report::{DEFAULT_MARKER, OutputFormat, validate_comment_marker};
+use spec_diff::{DiffOptions, run_diff};
 use verify::{
     InitLanguage, InstallScope, SuiteOptions, VerifyOptions, find_init_root, find_repo_root,
     run_doctor, run_init, run_toolchain, run_verify,
 };
 
-const EXIT_CODES: &str = "\
-EXIT CODES
-  0  Success
-  1  Verification, setup, or output failed
-  2  Invalid arguments, invalid config, or missing Lean tools";
-
-fn usage_text() -> String {
-    format!(
-        "\
-bluffproof {}
-
-USAGE
-  bluffproof <command> [options]
-
-COMMANDS
-  verify     Check Lean proofs and run oracle parity suites
-  doctor     Check this project's Lean toolchain, config, oracle, and suites
-  toolchain  Install the pinned Lean toolchain (--local uses .elan/)
-  init       Scaffold a Lean spec and a parity test
-  compile    Generate Lean models and tests from Gherkin features
-  agents     Install or check agent rules, skills, and hooks
-  hook       Handle an agent lifecycle event
-
-OPTIONS
-  -h, --help     Print help
-  -V, --version  Print version
-
-EXAMPLES
-  bluffproof init --name 01-rate-limit --lang rust
-  bluffproof toolchain --local
-  bluffproof verify --proof-only
-
-{EXIT_CODES}",
-        env!("CARGO_PKG_VERSION")
-    )
-}
-
-fn print_usage() {
-    println!("{}", usage_text());
-}
-
-fn print_verify_usage() {
-    println!(
-        "\
-USAGE
-  bluffproof verify [options]
-
-OPTIONS
-  --config <path>          Load a config file (default: .bluffproof.toml at repo root)
-  --suite <name>           Run a configured suite by name (repeatable)
-  --spec <filter>          Match Lean module names by substring
-  --require-suites         Fail if no oracle parity suites are selected
-  --proof-only             Verify Lean proofs and skip oracle parity
-  --format <format>        Render human, json, markdown, or pr-comment (default: human)
-  --pr-comment             Alias for --format pr-comment
-  --comment-marker <text>  Set the sticky PR comment marker
-  --output <path>          Write the rendered report to a file
-  --json-output <path>     Also write the JSON report to a file
-  --github-output <path>   Append verification outputs for GitHub Actions
-  -h, --help               Print help
-
-EXAMPLES
-  bluffproof verify --proof-only
-  bluffproof verify --suite rust --suite python --require-suites
-  bluffproof verify --format markdown --output verification.md
-
-{EXIT_CODES}"
-    );
-}
+/// What `bluffproof guide` prints. The README sends coding agents to this file on GitHub.
+const AGENT_GUIDE: &str = include_str!("agent_guide.md");
 
 enum ParseOutcome<T> {
     Ready(T),
@@ -100,6 +56,7 @@ fn next_value<'a>(args: &mut Args<'_, 'a>, flag: &str) -> Result<&'a str, String
 }
 
 fn parse_suite_flag(
+    command: &str,
     options: &mut SuiteOptions,
     flag: &str,
     args: &mut Args<'_, '_>,
@@ -108,7 +65,7 @@ fn parse_suite_flag(
         "--config" => options.config_path = Some(next_value(args, flag)?.into()),
         "--suite" => options.names.push(next_value(args, flag)?.into()),
         "--require-suites" => options.require_suites = true,
-        other => return Err(format!("unknown argument '{other}'")),
+        other => return Err(help::unknown_argument(command, other)),
     }
     Ok(())
 }
@@ -122,45 +79,123 @@ fn parse_verify_args(args: &[&str]) -> Result<ParseOutcome<VerifyOptions>, Strin
         comment_marker: DEFAULT_MARKER.into(),
         spec_filter: None,
         proof_only: false,
+        github_annotations: false,
+        fresh: false,
+        cache: CacheOptions::default(),
+        save_proofs: None,
         suites: SuiteOptions::default(),
     };
 
     let mut args = args.iter().copied();
     while let Some(flag) = args.next() {
-        match flag {
-            "--format" => opts.format = next_value(&mut args, flag)?.parse()?,
-            "--pr-comment" => opts.format = OutputFormat::PrComment,
-            "--output" => opts.output_path = Some(next_value(&mut args, flag)?.into()),
-            "--json-output" => opts.json_output_path = Some(next_value(&mut args, flag)?.into()),
-            "--github-output" => {
-                opts.github_output_path = Some(next_value(&mut args, flag)?.into());
-            }
-            "--comment-marker" => {
-                opts.comment_marker = validate_comment_marker(next_value(&mut args, flag)?)?;
-            }
-            "--spec" => opts.spec_filter = Some(next_value(&mut args, flag)?.into()),
-            "--proof-only" => opts.proof_only = true,
-            "-h" | "--help" => return Ok(ParseOutcome::Help),
-            _ => parse_suite_flag(&mut opts.suites, flag, &mut args)?,
+        if matches!(flag, "-h" | "--help") {
+            return Ok(ParseOutcome::Help);
+        }
+        if !verify_report_flag(&mut opts, flag, &mut args)?
+            && !verify_proof_flag(&mut opts, flag, &mut args)?
+        {
+            parse_suite_flag("verify", &mut opts.suites, flag, &mut args)?;
         }
     }
-
-    if opts.proof_only && opts.suites.require_suites {
-        return Err("--proof-only conflicts with --require-suites".into());
-    }
+    check_verify_options(&opts)?;
     Ok(ParseOutcome::Ready(opts))
 }
 
-fn parse_doctor_args(args: &[&str]) -> Result<ParseOutcome<SuiteOptions>, String> {
+/// Applies `flag` if it says where the report goes and how it looks.
+fn verify_report_flag(
+    opts: &mut VerifyOptions,
+    flag: &str,
+    args: &mut Args<'_, '_>,
+) -> Result<bool, String> {
+    match flag {
+        "--format" => opts.format = next_value(args, flag)?.parse()?,
+        "--pr-comment" => opts.format = OutputFormat::PrComment,
+        "--output" | "--json-output" | "--github-output" => {
+            *report_path(opts, flag) = Some(next_value(args, flag)?.into());
+        }
+        "--comment-marker" => {
+            opts.comment_marker = validate_comment_marker(next_value(args, flag)?)?;
+        }
+        "--github-annotations" => opts.github_annotations = true,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// The path that `--output`, `--json-output` or `--github-output` sets.
+fn report_path<'o>(opts: &'o mut VerifyOptions, flag: &str) -> &'o mut Option<PathBuf> {
+    match flag {
+        "--output" => &mut opts.output_path,
+        "--json-output" => &mut opts.json_output_path,
+        _ => &mut opts.github_output_path,
+    }
+}
+
+/// Applies `flag` if it says which proofs are checked and how.
+fn verify_proof_flag(
+    opts: &mut VerifyOptions,
+    flag: &str,
+    args: &mut Args<'_, '_>,
+) -> Result<bool, String> {
+    match flag {
+        "--spec" => opts.spec_filter = Some(next_value(args, flag)?.into()),
+        "--proof-only" => opts.proof_only = true,
+        "--fresh" => opts.fresh = true,
+        "--no-cache" => opts.cache.disabled = true,
+        "--proof-cache" => opts.cache.trusted = Some(next_value(args, flag)?.into()),
+        "--save-proofs" => opts.save_proofs = Some(next_value(args, flag)?.into()),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Refuses flags that contradict each other.
+fn check_verify_options(opts: &VerifyOptions) -> Result<(), String> {
+    if opts.proof_only && opts.suites.require_suites {
+        return Err("--proof-only conflicts with --require-suites".into());
+    }
+    if opts.cache.disabled && opts.cache.trusted.is_some() {
+        return Err("--no-cache conflicts with --proof-cache".into());
+    }
+    if opts.save_proofs.is_some() {
+        if !opts.fresh {
+            return Err("--save-proofs requires --fresh, because an existing formal/.lake is not to be trusted elsewhere".into());
+        }
+        if opts.spec_filter.is_some() || opts.cache.trusted.is_some() {
+            return Err(
+                "--save-proofs checks every proof itself. Remove --spec and --proof-cache".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `--format` of the commands that print either text or JSON.
+fn wants_json(command: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "human" => Ok(false),
+        "json" => Ok(true),
+        other => Err(format!(
+            "unsupported --format '{other}' for {command}. Use human or json."
+        )),
+    }
+}
+
+fn parse_doctor_args(args: &[&str]) -> Result<ParseOutcome<(SuiteOptions, bool)>, String> {
     let mut options = SuiteOptions::default();
+    let mut json = false;
     let mut args = args.iter().copied();
     while let Some(flag) = args.next() {
         if matches!(flag, "-h" | "--help") {
             return Ok(ParseOutcome::Help);
         }
-        parse_suite_flag(&mut options, flag, &mut args)?;
+        if flag == "--format" {
+            json = wants_json("doctor", next_value(&mut args, flag)?)?;
+            continue;
+        }
+        parse_suite_flag("doctor", &mut options, flag, &mut args)?;
     }
-    Ok(ParseOutcome::Ready(options))
+    Ok(ParseOutcome::Ready((options, json)))
 }
 
 fn parse_toolchain_args(args: &[&str]) -> Result<ParseOutcome<InstallScope>, String> {
@@ -168,9 +203,7 @@ fn parse_toolchain_args(args: &[&str]) -> Result<ParseOutcome<InstallScope>, Str
         [] => Ok(ParseOutcome::Ready(InstallScope::Global)),
         ["--local"] => Ok(ParseOutcome::Ready(InstallScope::Local)),
         ["-h" | "--help"] => Ok(ParseOutcome::Help),
-        [other, ..] => Err(format!(
-            "unexpected argument '{other}' for toolchain; usage: bluffproof toolchain [--local]"
-        )),
+        ["--local", other, ..] | [other, ..] => Err(help::unknown_argument("toolchain", other)),
     }
 }
 
@@ -188,31 +221,13 @@ fn parse_init_args<'a>(args: &[&'a str]) -> Result<ParseOutcome<InitOptions<'a>>
     while let Some(arg) = args.next() {
         let name = match arg {
             "--name" => next_value(&mut args, arg)?,
-            "--lang" => {
-                options.compile.language = Some(next_value(&mut args, arg)?.parse()?);
-                continue;
-            }
-            "--bdd" => {
-                options.bdd = true;
-                continue;
-            }
-            "--from" => {
-                if options
-                    .from
-                    .replace(next_value(&mut args, arg)?.into())
-                    .is_some()
-                {
-                    return Err("init accepts one --from path".into());
-                }
-                continue;
-            }
-            "--no-agents" => {
-                options.compile.no_agents = true;
+            "--lang" | "--bdd" | "--from" | "--no-agents" => {
+                init_flag(&mut options, arg, &mut args)?;
                 continue;
             }
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             name if !name.starts_with('-') => name,
-            other => return Err(format!("unknown argument '{other}' for init")),
+            other => return Err(help::unknown_argument("init", other)),
         };
         if options.slug.replace(name).is_some() {
             return Err("init accepts one spec name".into());
@@ -224,8 +239,33 @@ fn parse_init_args<'a>(args: &[&'a str]) -> Result<ParseOutcome<InitOptions<'a>>
     Ok(ParseOutcome::Ready(options))
 }
 
-fn parse_compile_args(args: &[&str]) -> Result<ParseOutcome<CompileOptions>, String> {
+/// Applies one of the flags of `init` that do not name the spec.
+fn init_flag(
+    options: &mut InitOptions<'_>,
+    flag: &str,
+    args: &mut Args<'_, '_>,
+) -> Result<(), String> {
+    match flag {
+        "--lang" => options.compile.language = Some(next_value(args, flag)?.parse()?),
+        "--bdd" => options.bdd = true,
+        "--from" => {
+            if options
+                .from
+                .replace(next_value(args, flag)?.into())
+                .is_some()
+            {
+                return Err("init accepts one --from path".into());
+            }
+        }
+        "--no-agents" => options.compile.no_agents = true,
+        other => return Err(help::unknown_argument("init", other)),
+    }
+    Ok(())
+}
+
+fn parse_compile_args(args: &[&str]) -> Result<ParseOutcome<(CompileOptions, bool)>, String> {
     let mut options = CompileOptions::default();
+    let mut json = false;
     let mut args = args.iter().copied();
     while let Some(arg) = args.next() {
         match arg {
@@ -233,20 +273,128 @@ fn parse_compile_args(args: &[&str]) -> Result<ParseOutcome<CompileOptions>, Str
             "--check" => options.check = true,
             "--no-agents" => options.no_agents = true,
             "--force-tests" => options.force_tests = true,
+            "--format" => json = wants_json("compile", next_value(&mut args, arg)?)?,
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             feature if !feature.starts_with('-') => options.features.push(feature.into()),
-            other => return Err(format!("unknown argument '{other}' for compile")),
+            other => return Err(help::unknown_argument("compile", other)),
+        }
+    }
+    Ok(ParseOutcome::Ready((options, json)))
+}
+
+/// Reads the value of a `diff` flag that takes one, and refuses any other argument.
+fn set_diff_value(
+    options: &mut DiffOptions,
+    flag: &str,
+    args: &mut Args<'_, '_>,
+) -> Result<(), String> {
+    match flag {
+        "--base" => options.base = next_value(args, flag)?.into(),
+        "--head" => options.head = Some(next_value(args, flag)?.into()),
+        "--config" => options.config = Some(next_value(args, flag)?.into()),
+        "--format" => options.format = next_value(args, flag)?.parse()?,
+        other => return Err(help::unknown_argument("diff", other)),
+    }
+    Ok(())
+}
+
+fn parse_diff_args(args: &[&str]) -> Result<ParseOutcome<DiffOptions>, String> {
+    let mut options = DiffOptions::default();
+    let mut args = args.iter().copied();
+    while let Some(flag) = args.next() {
+        match flag {
+            "--fail-on-weakening" => options.fail_on_weakening = true,
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            other => set_diff_value(&mut options, other, &mut args)?,
+        }
+    }
+    if options.base.is_empty() {
+        return Err("diff requires --base <ref>".into());
+    }
+    Ok(ParseOutcome::Ready(options))
+}
+
+fn parse_check_approved_args(args: &[&str]) -> Result<ParseOutcome<ApprovedOptions>, String> {
+    let mut options = ApprovedOptions::default();
+    let mut args = args.iter().copied();
+    while let Some(flag) = args.next() {
+        match flag {
+            "--commit" => options.commit = next_value(&mut args, flag)?.into(),
+            "--all" => options.all = true,
+            "--format" => options.format = next_value(&mut args, flag)?.parse()?,
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            other => return Err(help::unknown_argument("check-approved", other)),
+        }
+    }
+    if options.commit.is_empty() {
+        return Err("check-approved requires --commit <full hash>".into());
+    }
+    Ok(ParseOutcome::Ready(options))
+}
+
+fn parse_plan_args(args: &[&str]) -> Result<ParseOutcome<PlanOptions>, String> {
+    let mut options = PlanOptions::default();
+    let mut args = args.iter().copied();
+    while let Some(flag) = args.next() {
+        match flag {
+            "--base" => options.base = next_value(&mut args, flag)?.into(),
+            "--proof-cache" => options.cache.trusted = Some(next_value(&mut args, flag)?.into()),
+            "--format" => options.format = next_value(&mut args, flag)?.parse()?,
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            other => return Err(help::unknown_argument("plan", other)),
+        }
+    }
+    if options.base.is_empty() {
+        return Err("plan requires --base <ref>".into());
+    }
+    Ok(ParseOutcome::Ready(options))
+}
+
+/// `plan` answers in JSON even when its other arguments are wrong, so that a script never has to
+/// read an empty answer as a decision.
+fn plan(cwd: &std::path::Path, args: &[&str]) -> i32 {
+    match parse_plan_args(args) {
+        Err(message) if args.windows(2).any(|pair| pair == ["--format", "json"]) => {
+            plan_error(&message, Format::Json)
+        }
+        parsed => dispatch("plan", parsed, |options| run_plan(cwd, &options)),
+    }
+}
+
+fn parse_agents_args(args: &[&str]) -> Result<ParseOutcome<AgentsOptions>, String> {
+    let mut options = AgentsOptions::default();
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--check" => options.check = true,
+            "--format" => options.json = wants_json("agents", next_value(&mut args, arg)?)?,
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            other => return Err(help::unknown_argument("agents", other)),
         }
     }
     Ok(ParseOutcome::Ready(options))
 }
 
-fn parse_agents_args(args: &[&str]) -> Result<ParseOutcome<bool>, String> {
+fn parse_guide_args(args: &[&str]) -> Result<ParseOutcome<()>, String> {
     match args {
-        [] => Ok(ParseOutcome::Ready(false)),
-        ["--check"] => Ok(ParseOutcome::Ready(true)),
+        [] => Ok(ParseOutcome::Ready(())),
         ["-h" | "--help"] => Ok(ParseOutcome::Help),
-        [other, ..] => Err(format!("unexpected argument {other:?} for agents")),
+        [other, ..] => Err(help::unknown_argument("guide", other)),
+    }
+}
+
+/// Prints the guide. A reader that stops early, such as `head`, is not an error.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the guide is text of this program, and a closed pipe is not an error here"
+)]
+fn guide() -> i32 {
+    match std::io::stdout().write_all(AGENT_GUIDE.as_bytes()) {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            eprintln!("error: writing the guide: {error}");
+            1
+        }
+        _ => 0,
     }
 }
 
@@ -261,7 +409,7 @@ fn parse_hook_args(
             "--agent" if agent.is_none() => agent = Some(next_value(&mut args, arg)?.parse()?),
             "--event" if event.is_none() => event = Some(next_value(&mut args, arg)?.parse()?),
             "-h" | "--help" => return Ok(ParseOutcome::Help),
-            other => return Err(format!("unexpected argument {other:?} for hook")),
+            other => return Err(help::unknown_argument("hook", other)),
         }
     }
     Ok(ParseOutcome::Ready((
@@ -281,16 +429,18 @@ fn init(root: &std::path::Path, options: &InitOptions<'_>) -> i32 {
         );
     }
     if options.bdd || options.from.is_some() {
-        if let Err(message) = init_bdd(
+        return match init_bdd(
             root,
             options.slug,
             options.from.as_deref(),
             &options.compile,
         ) {
-            eprintln!("error: {message}");
-            return 1;
-        }
-        return 0;
+            Ok(outcome) => outcome.print(root),
+            Err(failure) => {
+                eprintln!("error: {failure}");
+                failure.code.exit_code()
+            }
+        };
     }
     let Some(slug) = options.slug else {
         eprintln!("error: init requires a specification slug");
@@ -302,107 +452,122 @@ fn init(root: &std::path::Path, options: &InitOptions<'_>) -> i32 {
         options.compile.language.unwrap_or(InitLanguage::Rust),
     );
     if code == 0 && !options.compile.no_agents {
-        return agents::run_agents(root, false);
+        return agents::run_agents(root, AgentsOptions::default());
     }
     code
 }
 fn dispatch<T>(
+    command: &str,
     parsed: Result<ParseOutcome<T>, String>,
-    help: impl FnOnce(),
     run: impl FnOnce(T) -> i32,
 ) -> i32 {
     match parsed {
         Ok(ParseOutcome::Ready(options)) => run(options),
-        Ok(ParseOutcome::Help) => {
-            help();
-            0
-        }
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            2
-        }
+        Ok(ParseOutcome::Help) => print_help(command),
+        Err(message) => usage_error(&message),
     }
 }
 
+fn usage_error(message: &str) -> i32 {
+    eprintln!("error: {message}");
+    2
+}
+
+fn print_help(command: &str) -> i32 {
+    match help::command(command) {
+        Some(text) => {
+            println!("{text}");
+            0
+        }
+        None => usage_error(&help::unknown_command(command)),
+    }
+}
+
+/// The arguments as text, or the error for the first one that is not UTF-8.
+fn arguments() -> Result<Vec<String>, String> {
+    env::args_os()
+        .skip(1)
+        .enumerate()
+        .map(|(at, argument)| {
+            argument.into_string().map_err(|argument| {
+                format!(
+                    "argument {} is not valid UTF-8: {}",
+                    at + 1,
+                    argument.to_string_lossy()
+                )
+            })
+        })
+        .collect()
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let code = match arguments() {
+        Ok(args) => run(&args.iter().map(String::as_str).collect::<Vec<_>>()),
+        Err(message) => usage_error(&message),
+    };
+    ExitCode::from(u8::try_from(output::exit_code(code)).unwrap_or(1))
+}
+
+fn run(args: &[&str]) -> i32 {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let repo_root = find_repo_root(&cwd);
+    match args {
+        ["doctor", args @ ..] => dispatch("doctor", parse_doctor_args(args), |(opts, json)| {
+            run_doctor(&repo_root, &opts, json)
+        }),
+        ["toolchain", args @ ..] => dispatch("toolchain", parse_toolchain_args(args), |scope| {
+            run_toolchain(&repo_root, scope)
+        }),
+        ["init", args @ ..] => dispatch("init", parse_init_args(args), |opts| {
+            init(&find_init_root(&cwd), &opts)
+        }),
+        ["compile", args @ ..] => dispatch("compile", parse_compile_args(args), |(opts, json)| {
+            run_compile(&find_init_root(&cwd), &opts, json)
+        }),
+        ["diff", args @ ..] => dispatch("diff", parse_diff_args(args), |opts| {
+            run_diff(&cwd, &repo_root, &opts)
+        }),
+        ["check-approved", args @ ..] => dispatch(
+            "check-approved",
+            parse_check_approved_args(args),
+            |options| run_check_approved(&cwd, &options),
+        ),
+        ["plan", args @ ..] => plan(&cwd, args),
+        ["agents", args @ ..] => dispatch("agents", parse_agents_args(args), |opts| {
+            agents::run_agents(&find_init_root(&cwd), opts)
+        }),
+        ["guide", args @ ..] => dispatch("guide", parse_guide_args(args), |()| guide()),
+        ["hook", args @ ..] => dispatch("hook", parse_hook_args(args), |(agent, event)| {
+            agents::run_hook(&cwd, agent, event)
+        }),
+        ["verify", args @ ..] => dispatch("verify", parse_verify_args(args), |opts| {
+            run_verify(&repo_root, &opts)
+        }),
+        other => run_information(other),
+    }
+}
 
-    let code = match args.as_slice() {
+/// Help, the version, and what to say when there is no such command.
+fn run_information(args: &[&str]) -> i32 {
+    match args {
         [] => {
-            eprintln!("{}", usage_text());
+            eprintln!("{}", help::overview());
             2
         }
-        ["help", "verify"] => {
-            print_verify_usage();
+        ["-h" | "--help" | "help"] | ["help", "-h" | "--help" | "help"] => {
+            println!("{}", help::overview());
             0
         }
-        ["-h" | "--help" | "help"] => {
-            print_usage();
-            0
-        }
+        ["help", command] => print_help(command),
+        ["help", _, other, ..] => usage_error(&format!(
+            "help takes one command, and got an extra argument '{other}'"
+        )),
         ["-V" | "--version"] => {
             println!("bluffproof {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        ["doctor", args @ ..] => dispatch(
-            parse_doctor_args(args),
-            || {
-                println!(
-                    "USAGE\n  bluffproof doctor [--config <path>] [--suite <name>] [--require-suites]"
-                );
-            },
-            |opts| run_doctor(&repo_root, &opts),
-        ),
-        ["toolchain", args @ ..] => dispatch(
-            parse_toolchain_args(args),
-            || println!("USAGE\n  bluffproof toolchain [--local]"),
-            |scope| run_toolchain(&repo_root, scope),
-        ),
-        ["init", args @ ..] => dispatch(
-            parse_init_args(args),
-            || {
-                println!(
-                    "USAGE\n  bluffproof init <slug> [--lang rust|ts|python] [--bdd] [--no-agents]\n  bluffproof init --name <slug> [--lang rust|ts|python] [--bdd] [--no-agents]\n  bluffproof init --from <feature> [--lang rust|ts|python] [--no-agents]"
-                );
-            },
-            |opts| init(&find_init_root(&cwd), &opts),
-        ),
-        ["compile", args @ ..] => dispatch(
-            parse_compile_args(args),
-            || {
-                println!(
-                    "USAGE\n  bluffproof compile [--check] [<feature>...] [--lang rust|ts|python] [--no-agents] [--force-tests]"
-                );
-            },
-            |opts| run_compile(&find_init_root(&cwd), &opts),
-        ),
-        ["agents", args @ ..] => dispatch(
-            parse_agents_args(args),
-            || println!("USAGE\n  bluffproof agents [--check]"),
-            |check| agents::run_agents(&find_init_root(&cwd), check),
-        ),
-        ["hook", args @ ..] => dispatch(
-            parse_hook_args(args),
-            || {
-                println!(
-                    "USAGE\n  bluffproof hook --agent <claude|codex|antigravity> [--event <SessionStart|PreToolUse|PostToolUse|Stop>]"
-                );
-            },
-            |(agent, event)| agents::run_hook(&cwd, agent, event),
-        ),
-        ["verify", args @ ..] => dispatch(parse_verify_args(args), print_verify_usage, |opts| {
-            run_verify(&repo_root, &opts)
-        }),
-        [other, ..] => {
-            eprintln!("error: unknown subcommand '{other}'\n{}", usage_text());
-            2
-        }
-    };
-
-    ExitCode::from(u8::try_from(code).unwrap_or(1))
+        [other, ..] => usage_error(&help::unknown_command(other)),
+    }
 }
 
 #[cfg(test)]
