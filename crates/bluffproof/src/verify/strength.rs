@@ -21,6 +21,7 @@ use super::native::STRENGTH;
 use super::parity::{TrustedOracle, canonical_json};
 use super::suite_process::{Ending, Limits, available_memory, watched};
 use super::{ParityFeatures, TempDirGuard, lake_name, route_module, run_in_order};
+use crate::gherkin::FeatureSpec;
 use crate::gherkin::harness::exhaustive_inputs;
 use crate::gherkin::inputs::corpus_file;
 use crate::lean_audit::strip_lean_comments;
@@ -58,6 +59,8 @@ pub(super) struct Job {
     pub(super) suites: Vec<String>,
     /// Whether the inputs are all that exist.
     pub(super) complete: bool,
+    /// The definitions of the model that `compile` writes.
+    pub(super) generated: Vec<String>,
     pub(super) inputs: BTreeMap<String, Compared>,
     /// The inputs that every run compares, or `None` when that is not known or all of them.
     fixed: Option<BTreeSet<String>>,
@@ -164,11 +167,15 @@ impl Job {
         let feature = specs.selected.iter().find(|feature| feature.slug == route);
         let complete = feature.is_some_and(|feature| exhaustive_inputs(feature).is_some());
         let sampled = feature.filter(|_| !complete);
+        let generated = feature.map_or(&[][..], FeatureSpec::generated_definitions);
+        let generated = generated.iter().map(|name| format!("{module}.{name}"));
+        let generated = generated.collect();
         Self {
             module,
             route: route.to_owned(),
             suites: Vec::new(),
             complete,
+            generated,
             inputs: BTreeMap::new(),
             // A generated test draws a part of its inputs anew in each run.
             fixed: sampled.map(|feature| {
@@ -534,10 +541,11 @@ fn write_input(
 fn write_spec(file: &mut impl Write, run: &Run, job: &Job) -> std::io::Result<()> {
     write!(
         file,
-        "{{\"id\":{},\"module\":{},\"suites\":{},\"complete\":{},\"known\":{},\"nextFault\":{},\"nextLimit\":{},\"compared\":[",
+        "{{\"id\":{},\"module\":{},\"suites\":{},\"generated\":{},\"complete\":{},\"known\":{},\"nextFault\":{},\"nextLimit\":{},\"compared\":[",
         run.id,
         json!(job.module),
         job.suites.len(),
+        json!(job.generated),
         job.complete,
         job.knows_fixed(),
         run.next_fault,
@@ -767,6 +775,7 @@ mod tests {
             route: "fee".into(),
             suites: vec!["Rust".into()],
             complete: false,
+            generated: Vec::new(),
             inputs: BTreeMap::new(),
             fixed: None,
             saved_inputs: None,

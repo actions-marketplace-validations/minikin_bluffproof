@@ -35,6 +35,8 @@ structure Spec where
   id : Nat
   module : Name
   suites : Nat
+  /-- Definitions that `compile` writes. A mistake in them is none that an implementation can have. -/
+  generated : Array Name
   /-- Whether `compared` holds every input there is. -/
   complete : Bool
   /-- Whether `everyRun` is known. If not, it is true for all inputs. -/
@@ -57,6 +59,7 @@ private def readSpec (json : Json) : Except String Spec := do
     id := ← nat "id"
     module := (← (← json.getObjVal? "module").getStr?).toName
     suites := ← nat "suites"
+    generated := ← (← (← json.getObjVal? "generated").getArr?).mapM fun name => return (← name.getStr?).toName
     complete := ← (← json.getObjVal? "complete").getBool?
     known := ← (← json.getObjVal? "known").getBool?
     nextFault := ← nat "nextFault"
@@ -961,11 +964,11 @@ private def printStatus (kind : String) (spec : Spec) (index : Nat) (status : St
   print kind <| [("spec", toJson spec.id), ("index", toJson index)] ++ status
 
 /-- The faults of the model, without those that change nothing and those that say the same. -/
-private def listFaults (prepared : Prepared) : IO (Except String (Array (Name × Fault × Expr))) := do
+private def listFaults (prepared : Prepared) (generated : Array Name) : IO (Except String (Array (Name × Fault × Expr))) := do
   let { source, model, .. } := prepared
   let mut found := #[]
   for site in model.definitions do
-    if isDerived source site then continue
+    if generated.contains site || isDerived source site then continue
     let some (info, body) := bodyOf source site | continue
     -- A type or a proposition is not computed.
     let faults := do
@@ -1028,7 +1031,7 @@ private unsafe def score (env : Environment) (isProject : Name → Bool) (spec :
   let rest ← match ← checkCopies spec model drawn with
     | .ok probes => pure probes
     | .error reason => return ← unavailable reason
-  let faults ← match ← listFaults prepared with
+  let faults ← match ← listFaults prepared spec.generated with
     | .ok faults => pure faults
     | .error error => return ← unavailable error
   let kept := if faults.size ≤ maxFaults then faults else

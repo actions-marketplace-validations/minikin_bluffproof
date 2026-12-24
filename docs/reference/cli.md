@@ -433,7 +433,11 @@ and then has the Lean kernel confirm that the statement is false for it. JSON ha
 place of `kernel` in `confirmedBy` when the kernel could not. When no input is found, that is not
 evidence that the rule holds. Every input stays inside each
 [`@range`](gherkin.md#number-ranges). A proof still has to hold for every number, so a rule that is
-false only outside stays `unproved` until its theorem has the range as a condition. In a
+false only outside stays `unproved` until its theorem has the range as a condition. For a
+[`@stateful`](../guides/stateful.md) feature it tries sequences of commands: those of the scenarios,
+sequences that repeat a command, also with every number at an end of its range, and those that
+`verify` makes from the constants of the model. A variable `state` gets only states that some of these
+commands lead to, and the report shows the commands in place of the state. In a
 hand-written spec, the search needs variables that Lean can read
 from JSON and values to try, which it has for numbers, booleans and strings. Otherwise the report
 says why it did not search.
