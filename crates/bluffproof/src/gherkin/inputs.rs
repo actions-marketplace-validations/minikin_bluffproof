@@ -3,6 +3,7 @@
 
 pub(crate) mod code;
 mod guided;
+mod search;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -18,6 +19,7 @@ use super::ranges::NumberRange;
 use super::sampler::Favourites;
 use super::{FeatureSpec, Fields, KnownWireType};
 use crate::verify::canonical_json;
+pub(crate) use search::{Samples, samples};
 
 const MAX_SAFE_NAT: u64 = 9_007_199_254_740_991;
 
