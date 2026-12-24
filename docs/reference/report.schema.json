@@ -541,6 +541,10 @@
             "key": {
               "type": "string"
             },
+            "modulesReused": {
+              "type": "integer",
+              "minimum": 1
+            },
             "note": {
               "type": "string"
             }
