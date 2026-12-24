@@ -15,6 +15,11 @@ Each entry starts with the text `bluffproof` prints. In `human` output it follow
 
 ## Toolchain
 
+**`no Bluffproof project here: <dir> has no formal/ directory.`** (`BP017`, exit 2) `verify`
+and `doctor` ran outside a project. Change to the project, run `bluffproof compile` when
+the project already has features or OpenSpec capabilities, or start one with `bluffproof init <slug> --bdd`. In such a
+directory `compile` writes nothing and says that there is no feature.
+
 **``'lake' not found. Install Lean 4 (leanprover/lean4:v4.36.0) with `bluffproof toolchain --local`.``**
 `verify` checks `$BLUFFPROOF_ELAN_HOME/bin` when set. Otherwise it looks in `.elan/bin`
 at the repository root, then `$ELAN_HOME/bin`,
@@ -75,7 +80,8 @@ module with no public theorems, a check module that only imports it is enough. O
 move the helpers into the spec module that uses them.
 
 **``missing `#print axioms Specs.Foo.bar` ``.** Add that line to `formal/Specs/FooCheck.lean`.
-If `bar` is a helper rather than a contract theorem, mark it `private`. The Axiom Audit
+When the message also says which name the check module still holds, a theorem was probably
+renamed: restore its name. If `bar` is a helper rather than a contract theorem, mark it `private`. The Axiom Audit
 still checks the axioms of a private theorem.
 
 **`no matching spec modules discovered under formal/Specs`.** `formal/Specs/` holds no spec
@@ -87,23 +93,28 @@ name (`Specs.TokenBucket`) or the file stem (`TokenBucket`), not of the slug
 fail the build too: an unused variable or a deprecated name is enough. A failing `example`
 shows the unsolved goal at its line.
 
+**`rule "<title>" is proved, but Lean warns about its theorem: ...`.** The proof is accepted
+and the warning is not. For a variable that is not referenced, remove that hypothesis from the
+theorem, or use it.
+
 **`leanchecker failed:`.** The output names the module and carries the checker's stderr. Read
 that first: the same heading covers a checker that fails to start, runs out of time, or exits
 nonzero for another reason.
 Only when the checker reports a rejected declaration did the kernel reject a proof that the
 elaborator accepted, which is worth reporting to the Lean project with that module.
 
-**`... does not belong to the compiled module Specs.Foo, ...`** A file such as
+**`... does not belong to the compiled module Specs.Foo, ...`** (`BP209`, exit 11) A file such as
 `Foo.olean.private` is beside a compiled module that is no `module`, or the parts of a `module`
 do not fit together. `leanchecker` would read another proof there than Lean does. Lean and Lake do
 not write such files, so find out what did. Then run `lake clean` in `formal/`, or
 `bluffproof verify --fresh`.
 
-**`the compiled module Specs.Foo holds a declaration that the kernel check would not read: ...`**
+**`the compiled module Specs.Foo holds a declaration that the kernel check would not read: ...`** (`BP209`,
+exit 11)
 Something other than Lean changed the compiled module. Find out what did, then run `lake clean` in
 `formal/`, or `bluffproof verify --fresh`.
 
-**`Git tracks formal/.lake/<file>, which is in a build directory of Lake`**
+**`Git tracks formal/.lake/<file>, which is in a build directory of Lake`** (`BP208`, exit 11)
 Someone committed compiled files. Lake uses them again without a look at your sources, so whoever
 wrote the commit could have put another proof there. Run `git rm -r --cached formal/.lake`, or name
 the `buildDir` in the message instead, delete the directory, and add it to `.gitignore`.
@@ -223,6 +234,10 @@ If the project needs more time, set `BLUFFPROOF_LEAN_TIMEOUT` to a number of sec
 **`The process ended with signal: 9 (SIGKILL). The system may have stopped it because memory ran out.`**
 The operating system stopped Lean, so `verify` exits 1 and says nothing about the proofs. Close other programs, avoid running several `verify` commands at
 the same time, or use a machine with more memory. Then run the command again.
+
+**`the build output changed during the run, so nothing is proved. ...`** (`BP003`, exit 1) Something wrote to
+`formal/.lake/build` while the checks read it, for example an editor that builds the project after
+you save a file. Run `verify` again when it is done.
 
 **`Lean could not read the compiled modules, so nothing is proved. ...`** A file in
 `formal/.lake/build` is damaged. Run `lake clean` in `formal/`, or `bluffproof verify --fresh`.
@@ -374,7 +389,8 @@ axioms are still audited.
 
 **``formal/Specs/ClampCheck.lean: missing `#print axioms Specs.Clamp.result_within_bounds` ``.**
 You added or renamed a public theorem in the module of a Gherkin feature after the last compile. `bluffproof compile` regenerates
-`formal/Specs/ClampCheck.lean` from the theorems in the module.
+`formal/Specs/ClampCheck.lean` from the theorems in the module. If the message says that the
+check module still names another theorem and you did not mean to rename it, restore that name.
 
 **``formal/Specs/Clamp.lean is out of sync. Run `bluffproof compile`.`` from `compile` itself.**
 `compile` needs the six marker lines in their original order: `-- BEGIN GENERATED TYPES`
@@ -709,6 +725,22 @@ Usually the code under test ended the process, for example with `process.exit(0)
 input that the message names. The same happens when the suite's command hides a failure, such
 as `npm test || true`, or stops the test early.
 
+**`no adapter connected for spec "01-clamp"`.** The suite ran, and the generated Go test did not. Check
+that the command in `.bluffproof.toml` includes `./tests/...`, has `-count=1` and no `-run` that leaves
+out `TestParity`. A suite in a container cannot connect.
+
+**`the go adapter of spec "01-clamp" was refused: it was made for other fields than the feature has now`.**
+Run `bluffproof compile`. An adapter that you wrote yourself has to send the schema in the message,
+after you have checked that it handles the new fields.
+
+**`the Go suite failed: tests/01_clamp_oracle/adapter_test.go:3:8: ...`** (`BP302`) Go could not compile
+the test, so nothing was compared. Correct the code at that line. For an import, the hint says what
+to change: your own package starts with the module name in `go.mod`, as in `example.com/shop/cart`.
+
+**`tests/01_clamp_oracle/adapter_test.go still calls notConnected`.** Import your package in that file
+and let `evaluate` return what your code computes. The [Go guide](guides/go.md#connect-your-code) has
+an example.
+
 **`the rust parity test of spec "01-clamp" wrote no start record for its final record or its comparisons`.**
 The generated test is older than this version of Bluffproof, so run `bluffproof compile`. In a
 hand-written test, leave `harness` out of the lines.
@@ -741,10 +773,27 @@ Related failures from the same check:
 **``tests/01_clamp.oracle.test.ts uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``**
 The code outside the two generated blocks of the parity test still names `SCENARIOS`,
 usually because the scaffolded `evaluate` adapter was never connected to your code.
-`verify` checks this before it starts any suite, whenever it runs suites for a Gherkin
-feature. `compile --check` and `verify --proof-only` do not. Replace the adapter with a
+`verify` checks this before it builds the proofs, and again before it starts any suite, whenever
+it runs suites for a Gherkin feature. `compile --check` and `verify --proof-only` do not. Replace the adapter with a
 call to your implementation, as in
 the [tutorial](getting-started.md#5-connect-your-code).
+
+**``suite "Rust" runs `cargo test` with --locked, and there is no Cargo.lock in <dir> or above it.``**
+Run `cargo generate-lockfile` there and commit `Cargo.lock`. `verify` checks this before it
+builds the proofs. Where an option, a variable or a Cargo configuration can put the lock file
+elsewhere, Cargo decides when the suite runs.
+
+**``the Python suite compared input {...}, for which the model's own result "result" has a magnitude above 9007199254740991 ...``**
+(`BP307`) JSON carries whole numbers exactly up to that limit, so the oracle cannot send the
+result and the code is not to blame. Say in the feature what happens for large inputs, such as
+a cap, with a rule and a scenario, and follow it in `evaluate` and in your code.
+
+**``the Python suite: the output for {...} has other keys than the model's: missing ["fee"], not in the model ["free"]``.**
+The adapter in the parity test returns other names than the feature's output fields.
+
+**``the TypeScript suite failed: Error [ERR_MODULE_NOT_FOUND]: Cannot find module '<path>' ...``.**
+Under `node --test`, an import of a file needs its full name, as in `'../src/name.ts'`. The hint
+names the files beside `<path>` that the import can mean, or says that there is no such file.
 
 **``tests/01_clamp.oracle.test.ts uses the oracle outside the generated blocks, so evaluate could return the model's own answer. …``**
 Your part of the file names `Oracle` or `ORACLE_BIN`. Call only the production implementation
@@ -885,12 +934,13 @@ snapshots, so it refuses a `buildDir` that holds `.lean` files or a source direc
 `buildDir` to its own directory. A file Lake does not account for, such as a data file a suite
 reads, is still checked, even when it is named like a Lake output.
 
-**Missing JavaScript or Python test runner.** When `vitest` or `pytest` is missing,
-`verify` exits with one of these messages.
+**Missing test runner.** When `vitest`, `pytest` or `go` is missing,
+`verify` exits with one of these messages (`BP304`).
 
 ```text
 program ./node_modules/.bin/vitest is missing; run `npm ci`
 program pytest is missing; install pytest in PATH or .venv/bin
+program go is missing; install Go 1.21 or later from https://go.dev/dl/ and put its bin directory in PATH
 ```
 
 Install dependencies with `npm ci` or install `pytest`. `verify` adds `.venv/bin` at
@@ -898,8 +948,8 @@ the repository root to `PATH`, so a virtual environment there is found without
 activation.
 
 **`no differential test suites were selected (--require-suites or require_suites)`.** No
-`[suites]` table, and none of `Cargo.toml`, `package.json` or `pyproject.toml` at the
-repository root. Add a `[suites.<name>]` table, or run with `--proof-only` while
+`[suites]` table, and none of `Cargo.toml`, `package.json`, `pyproject.toml` or `go.mod` with a
+generated test at the repository root. The message names a manifest in a subfolder. Add a `[suites.<name>]` table, or run with `--proof-only` while
 there is no harness yet.
 
 **The oracle replies `{"error":"unknown spec 'rate-limit'"}`.** `formal/Main.lean` has no
@@ -930,6 +980,11 @@ stored, and the proofs were checked as usual. `another build of bluffproof made 
 an update. `other users can write to <path>` needs `chmod go-w`. `the oracle in the build directory
 is not the one that was built with the cached proofs` means that something other than this project's
 last passing run wrote `formal/.lake`: if you do not know what, run `verify --fresh`.
+
+**`note: Bluffproof's checks could not be compiled, so Lean interprets them. ...`** The result is the
+same, but each run takes some seconds longer. The end of the line has the reason. On macOS, install
+the command line tools with `xcode-select --install`. When programs cannot start from the temporary
+directory, set `TMPDIR` to another one. `BLUFFPROOF_COMPILE_CHECKS=0` skips the attempt.
 
 **`--save-proofs saved nothing: <reason>`.** The directory is inside the project or cannot be
 written, the proofs have no key, or a file changed during the run. Commit

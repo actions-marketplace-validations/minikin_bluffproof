@@ -5,12 +5,14 @@
 //! hashes of the inputs. Somebody who also changes the trace is not noticed here. Only a build in a
 //! new directory, `verify --fresh`, rules that out.
 
+use std::ffi::OsStr;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use super::lake_outputs::files_under;
+use super::target_modules;
 use crate::lake_policy::LakePackage;
 use crate::project_fs::{ProjectRoot, open_regular};
 
@@ -34,8 +36,55 @@ pub(super) fn discard_unrecorded(
     let mut discarded = 0;
     for package in packages {
         discarded += discard_modules(package)? + discard_objects(package)?;
+        discard_orphans(package)?;
     }
     Ok(discarded)
+}
+
+/// Fails when Lake would write a module of `packages` through a link, so to a place that is not the
+/// one its path names.
+pub(super) fn refuse_links(packages: &[LakePackage]) -> Result<(), String> {
+    for package in packages {
+        let project = ProjectRoot::new(&package.dir);
+        for dir in [&package.lib_dir, &package.ir_dir] {
+            (project.existing_parent(&dir.join("module")))
+                .map_err(|err| format!("cannot build in {}: {err}", dir.display()))?;
+            if let Some(link) =
+                (files_under(dir, |_| true)?.iter()).find(|path| path.is_symlink() && path.is_dir())
+            {
+                return Err(format!(
+                    "cannot build in {}: it is a symbolic link. Replace it with a real directory.",
+                    link.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Discards the modules that Lake would not build again, because their source is gone or no target
+/// holds them any more. Lean still finds them, so a proof could use what an older source said.
+fn discard_orphans(package: &LakePackage) -> Result<(), String> {
+    let targets = target_modules(&package.dir, &package.config)?;
+    for path in files_under(&package.lib_dir, |_| true)? {
+        if path.extension() != Some(OsStr::new("olean")) {
+            continue;
+        }
+        let base = path.with_extension("");
+        let module = base.strip_prefix(&package.lib_dir).unwrap_or(&base);
+        let module: Option<Vec<String>> = module
+            .iter()
+            .map(|part| part.to_str().map(str::to_owned))
+            .collect();
+        if !module.is_some_and(|module| {
+            targets
+                .iter()
+                .any(|target| target.source(&module).is_some())
+        }) {
+            discard(package, &[beside(&base, ".trace"), path])?;
+        }
+    }
+    Ok(())
 }
 
 fn discard_modules(package: &LakePackage) -> Result<usize, String> {
@@ -253,7 +302,12 @@ mod tests {
             dir: root.path().to_path_buf(),
             lib_dir: root.path().join("lib"),
             ir_dir: root.path().join("ir"),
+            config: toml::toml! {
+                [[lean_lib]]
+                name = "A"
+            },
         };
+        write(&root.path().join("A/B.lean"), "");
         let packages = [package];
         let oracle = root.path().join("bin/oracle");
         let build = || {
@@ -298,6 +352,62 @@ mod tests {
         }
     }
 
+    /// Lake reads sources through a link, so the module stays.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_module_without_a_source_in_a_target_is_an_orphan() {
+        let root = tempfile::tempdir().expect("project");
+        let sources = tempfile::tempdir().expect("another directory");
+        write(&sources.path().join("B.lean"), "");
+        std::os::unix::fs::symlink(sources.path(), root.path().join("A")).expect("link");
+        write(&root.path().join("Tool.lean"), "");
+        write(&root.path().join("Tool/Part.lean"), "");
+        let package = LakePackage {
+            dir: root.path().to_path_buf(),
+            lib_dir: root.path().join("lib"),
+            ir_dir: root.path().join("ir"),
+            config: toml::toml! {
+                [[lean_lib]]
+                name = "A"
+                [[lean_exe]]
+                name = "tool"
+                root = "Tool"
+            },
+        };
+        for (module, stays) in [
+            ("A/B", true),
+            ("A/Gone", false),
+            ("Tool", true),
+            ("Tool/Part", false),
+        ] {
+            let olean = root.path().join(format!("lib/{module}.olean"));
+            write(&olean, "");
+            discard_orphans(&package).expect("readable output");
+            assert_eq!(olean.exists(), stays, "{module}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_anywhere_in_the_output_is_refused() {
+        for place in ["build", "build/ir", "build/lib/Specs"] {
+            let root = tempfile::tempdir().expect("project");
+            let elsewhere = tempfile::tempdir().expect("another directory");
+            let packages = [LakePackage {
+                dir: root.path().to_path_buf(),
+                lib_dir: root.path().join("build/lib"),
+                ir_dir: root.path().join("build/ir"),
+                config: toml::Table::new(),
+            }];
+            assert_eq!(refuse_links(&packages), Ok(()));
+            let link = root.path().join(place);
+            fs::create_dir_all(link.parent().expect("parent")).expect("directories");
+            std::os::unix::fs::symlink(elsewhere.path(), &link).expect("link");
+            let error = refuse_links(&packages).expect_err(place);
+            assert!(error.contains("symbolic link"), "{error}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn nothing_is_removed_through_a_link() {
@@ -312,6 +422,7 @@ mod tests {
             dir: root.path().to_path_buf(),
             lib_dir: linked.clone(),
             ir_dir: root.path().join("ir"),
+            config: toml::Table::new(),
         };
         let oracle = linked.join("oracle");
         let error = discard_unrecorded(root.path(), &[], Some(&oracle)).expect_err("a link");

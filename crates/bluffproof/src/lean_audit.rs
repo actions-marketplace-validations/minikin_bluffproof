@@ -162,6 +162,8 @@ pub(crate) struct AuditedModule {
     pub(crate) proves: bool,
     /// How many constants the module declares.
     pub(crate) declarations: usize,
+    /// The modules outside the toolchain that it imports itself.
+    pub(crate) imports: Vec<String>,
 }
 
 /// One line the audit programs print.
@@ -1121,19 +1123,55 @@ fn unprinted_theorems(
     let missing = theorems
         .iter()
         .filter(|theorem| !printed.contains(*theorem));
+    let missing: Vec<_> = missing.collect();
+    // A name the check module prints and the module no longer declares is likely the old one.
+    let gone: Vec<_> = (printed.iter())
+        .filter(|name| !theorems.contains(name) && !name.ends_with(".evalWireJson"))
+        .map(|name| format!("`{name}`"))
+        .collect();
+    let renamed = if gone.is_empty() || missing.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "It still names {}, which the module does not declare as a public theorem: if you renamed a theorem, restore its name. ",
+            gone.join(", ")
+        )
+    };
     let fix = if content.contains("-- BEGIN GENERATED TYPES") {
-        "Run `bluffproof compile`, or write `private theorem` if it is only a helper lemma."
+        "For a helper lemma, write `private theorem` instead. Run `bluffproof compile`."
     } else {
         "Add that line, or write `private theorem` if it is only a helper lemma."
     };
     Ok(missing
+        .into_iter()
         .map(|theorem| {
             format!(
-                "{}: missing `#print axioms {theorem}`. {fix}",
+                "{}: missing `#print axioms {theorem}`. {renamed}{fix}",
                 check_path.display()
             )
         })
         .collect())
+}
+
+/// Why no spec is left: the name given to `--spec` matches none, or there is none at all.
+pub(crate) fn nothing_discovered(filter: Option<&str>, stems: &[String]) -> String {
+    match filter {
+        Some(name) if !stems.is_empty() => format!(
+            "no spec is called `{name}`. `--spec` takes one of these names, or a part of it: {}.",
+            listed_names(stems)
+        ),
+        _ => "no matching spec modules discovered under formal/Specs".into(),
+    }
+}
+
+/// The first names of a list, and how many follow.
+pub(crate) fn listed_names(names: &[String]) -> String {
+    const LISTED: usize = 10;
+    let mut shown = names[..names.len().min(LISTED)].join(", ");
+    if names.len() > LISTED {
+        shown = format!("{shown} and {} more", names.len() - LISTED);
+    }
+    shown
 }
 
 /// Specs and their paired checks under `specs_root`, the `Specs` directory of the source root
@@ -1154,6 +1192,7 @@ pub(crate) fn discover_specs(
 
     let mut discovered = Vec::new();
     let mut check_gaps = Vec::new();
+    let stems: Vec<String> = spec_files.iter().map(|(stem, _)| stem.clone()).collect();
 
     for (stem, path) in spec_files {
         let module_name = format_spec_module_name(&stem);
@@ -1173,9 +1212,14 @@ pub(crate) fn discover_specs(
             .map(|decl| decl.name)
             .collect();
         let Some(check_path) = check_files.get(&stem) else {
+            // Beside the spec, wherever the lakefile's `srcDir` puts it.
+            let missing = path.with_file_name(format!("{stem}Check.lean"));
+            let missing =
+                Path::new("formal").join(missing.strip_prefix(formal_dir).unwrap_or(&missing));
             check_gaps.push(format!(
-                "{}: missing paired check module formal/Specs/{stem}Check.lean",
-                path.display()
+                "{}: missing paired check module {}. Add it, with an `import` of the module and a `#print axioms` line for each public theorem.",
+                path.display(),
+                missing.display()
             ));
             continue;
         };
@@ -1199,9 +1243,7 @@ pub(crate) fn discover_specs(
         return Err(check_gaps.join("\n"));
     }
     if discovered.is_empty() {
-        return Err(String::from(
-            "no matching spec modules discovered under formal/Specs",
-        ));
+        return Err(nothing_discovered(filter, &stems));
     }
 
     Ok(discovered)
@@ -2184,24 +2226,58 @@ pub(crate) fn check_bdd_theorems(
     module: &str,
     rules: &[String],
 ) -> Result<Vec<String>, String> {
+    let matched = rule_theorems(source, module, rules)?;
+    if let Some(name) = trivial_theorems(source)?.first() {
+        return Err(format!(
+            "public theorem {name} has a tautological conclusion"
+        ));
+    }
+    Ok(matched)
+}
+
+/// The theorem of each rule, in the order of the feature. Fails when a rule has none of its own.
+pub(crate) fn rule_theorems(
+    source: &str,
+    module: &str,
+    rules: &[String],
+) -> Result<Vec<String>, String> {
     let (stripped, annotations) = strip_bdd(source)?;
     let decl_code = restore_escaped_idents(source, &stripped);
     let theorems = scan_declarations(&decl_code)?.theorems;
     let matched = matched_rules(&annotations, module, rules, &theorems);
     require_bdd_rule_coverage(rules, &matched.keys().copied().collect())?;
-    for theorem in theorems {
+    Ok(matched.into_values().collect())
+}
+
+/// The public theorems, each with its line.
+pub(crate) fn public_theorems(source: &str) -> Result<Vec<(String, usize)>, String> {
+    let stripped = strip_lean_comments_and_literals(source)?;
+    let decl_code = restore_escaped_idents(source, &stripped);
+    let theorems = scan_declarations(&decl_code)?.theorems.into_iter();
+    Ok(theorems
+        .map(|theorem| {
+            let line = source[..theorem.name_offset].matches('\n').count() + 1;
+            (theorem.name, line)
+        })
+        .collect())
+}
+
+/// The public theorems whose conclusion is trivial by its text, such as the ones `compile` writes.
+pub(crate) fn trivial_theorems(source: &str) -> Result<Vec<String>, String> {
+    let stripped = strip_lean_comments_and_literals(source)?;
+    let decl_code = restore_escaped_idents(source, &stripped);
+    let mut trivial = Vec::new();
+    for theorem in scan_declarations(&decl_code)?.theorems {
         let name = &theorem.name;
         let offset = theorem.name_offset;
         let range = theorem_conclusion(&stripped[offset..])
             .ok_or_else(|| format!("cannot identify the conclusion of public theorem {name}"))?;
         let range = offset + range.start..offset + range.end;
         if is_trivial_conclusion(&stripped[range.clone()], &source[range]) {
-            return Err(format!(
-                "public theorem {name} has a tautological conclusion"
-            ));
+            trivial.push(theorem.name);
         }
     }
-    Ok(matched.into_values().collect())
+    Ok(trivial)
 }
 
 pub(crate) fn line_offsets(source: &str) -> impl Iterator<Item = (usize, &str)> {
@@ -2360,6 +2436,24 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn a_missing_check_module_is_named_where_the_source_directory_puts_it() {
+        let dir = tempfile::tempdir().expect("project");
+        let formal = dir.path().join("formal");
+        let specs = formal.join("lean").join("Specs");
+        fs::create_dir_all(&specs).expect("specs");
+        fs::write(
+            specs.join("Extra.lean"),
+            "namespace Specs.Extra\nend Specs.Extra\n",
+        )
+        .expect("spec");
+        let err = discover_specs(&formal, &specs, None).expect_err("no check module");
+        assert!(
+            err.contains("missing paired check module formal/lean/Specs/ExtraCheck.lean."),
+            "{err}"
+        );
+    }
 
     #[test]
     fn root_qualified_theorems_drop_the_enclosing_namespace() {
@@ -3199,7 +3293,7 @@ def main (args : List String) : IO Unit := do
             }
             let err = result.expect_err("a part that does not belong");
             assert!(
-                err.contains(expected) && err.contains("lake clean"),
+                err.contains(expected) && err.contains(crate::diagnostics::FOREIGN_BUILD),
                 "{err}"
             );
         }
@@ -3280,7 +3374,7 @@ def main (args : List String) : IO Unit := do
             assert!(output.status.success(), "{output:?}");
             let err = run_audit(root, &specs).expect_err(how);
             assert!(
-                err.contains(expected) && err.contains("lake clean"),
+                err.contains(expected) && err.contains(crate::diagnostics::FOREIGN_BUILD),
                 "{how}: {err}"
             );
         }
@@ -3332,6 +3426,7 @@ def main (args : List String) : IO Unit := do
         assert!(output.status.success(), "{output:?}");
         let err = run_audit(root, &specs).expect_err("the import is no module name");
         assert!(err.contains("can stand for another file"), "{err}");
+        assert!(err.contains(crate::diagnostics::FOREIGN_BUILD), "{err}");
     }
 
     #[test]

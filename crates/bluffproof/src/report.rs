@@ -303,9 +303,10 @@ fn deserialize_comparison_mode<'de, D: serde::Deserializer<'de>>(
         None => Ok(None),
         Some("suite_reported") => Ok(Some("suite_reported")),
         Some("suite_assertions") => Ok(Some("suite_assertions")),
+        Some("runner") => Ok(Some("runner")),
         Some(other) => Err(serde::de::Error::unknown_variant(
             other,
-            &["suite_reported", "suite_assertions"],
+            &["suite_reported", "suite_assertions", "runner"],
         )),
     }
 }
@@ -448,9 +449,21 @@ pub(crate) struct ProofCacheReport {
     pub(crate) source: Option<Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) key: Option<String>,
+    /// How many modules the kernel did not check again because they and all they import passed
+    /// before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) modules_reused: usize,
     /// Why the cache was not used, or the result not stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) note: Option<String>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 impl ProofCacheReport {
@@ -460,6 +473,7 @@ impl ProofCacheReport {
             stored: false,
             source: Some(source),
             key: None,
+            modules_reused: 0,
             note: None,
         }
     }
@@ -470,6 +484,7 @@ impl ProofCacheReport {
             stored: false,
             source: None,
             key: None,
+            modules_reused: 0,
             note: Some(reason),
         }
     }
@@ -487,7 +502,14 @@ impl ProofCacheReport {
                 key.get(..19).unwrap_or(key)
             ));
         }
-        self.note.clone()
+        self.note.clone().or_else(|| {
+            (self.modules_reused > 0).then(|| {
+                format!(
+                    "{} modules passed the kernel check before with the same files, and only the others were checked again",
+                    self.modules_reused
+                )
+            })
+        })
     }
 }
 
@@ -812,9 +834,23 @@ pub(crate) fn excerpt(text: &str, max_bytes: usize) -> String {
                 || line.contains("BLUFFPROOF_PARITY_SEED=")
         })
         .collect();
-    let (mut kept, _) = take_within(key_lines.iter().rev(), KEPT, max_bytes / 5);
-    kept.retain(|line| !short.body.contains(line.as_str()));
-    kept.reverse();
+    // The failing input matters most, then the lines after it.
+    let input = key_lines
+        .iter()
+        .rposition(|line| line.contains("counterexample input:"));
+    let first = input.unwrap_or(key_lines.len().saturating_sub(KEPT));
+    let mut room = (max_bytes / 4).saturating_sub(" omitted, among them]".len());
+    let mut kept: Vec<String> = key_lines[first..]
+        .iter()
+        .map(|line| clean_log_line(line))
+        .filter(|line| !short.body.contains(line.as_str()))
+        .filter(|line| {
+            let left = room.checked_sub(line.len() + 1);
+            room = left.unwrap_or(room);
+            left.is_some()
+        })
+        .take(KEPT)
+        .collect();
     if kept.is_empty() {
         return short.body;
     }
@@ -1064,10 +1100,11 @@ fn render_human_suite(out: &mut String, suite: &SuiteReportEntry) {
     let mut duration = format_duration(suite.duration_ms);
     if suite.passed {
         if let Some(count) = suite.suite_reported_comparisons {
-            let _ = write!(
-                duration,
-                ", {count} suite-reported comparisons matched oracle"
-            );
+            let whose = match suite.comparison_mode {
+                Some("runner") => "",
+                _ => "suite-reported ",
+            };
+            let _ = write!(duration, ", {count} {whose}comparisons matched oracle");
         } else if let Some(count) = suite.oracle_replies {
             let _ = write!(duration, ", {count} oracle replies, suite-asserted");
         }
@@ -3634,6 +3671,24 @@ mod tests {
 
         let wide = clip_log(&"x".repeat(5_000), 1_000, 40);
         assert!(wide.body.len() <= 1_000);
+    }
+
+    #[test]
+    fn a_short_excerpt_names_the_failing_input_before_the_rest() {
+        let filler = "a line of the test runner that says nothing\n".repeat(40);
+        let important = "counterexample input: {\"balance\":0,\"change\":-1,\"limit\":null}\nexpected: {\"accepted\":true,\"balance\":-1,\"owed\":1}\nactual: {\"accepted\":false,\"balance\":0,\"owed\":null}\n";
+        let seed = "seed: 3734035561 (set BLUFFPROOF_PARITY_SEED=3734035561 to repeat this run)\n";
+        let log = format!("{filler}{important}{seed}{filler}last line");
+        let all: Vec<_> = important.lines().chain([seed.trim_end()]).collect();
+        for (bytes, kept) in [(4_000, 4), (1_000, 3), (700, 2), (400, 1)] {
+            let text = excerpt(&log, bytes);
+            assert!(text.len() <= bytes, "{}: {text}", text.len());
+            let found: Vec<_> = text.lines().filter(|line| all.contains(line)).collect();
+            assert_eq!(found, all[..kept], "{bytes}: {text}");
+        }
+        // An input that is too long itself does not push out the other lines.
+        let oversized = log.replace(":null}", &format!(":{}}}", "1".repeat(300)));
+        assert!(excerpt(&oversized, 1_000).contains("expected: "));
     }
 
     #[test]

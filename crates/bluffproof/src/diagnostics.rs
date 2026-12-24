@@ -14,8 +14,12 @@ use serde_json::{Map, Value, json};
 use crate::config::Config;
 use crate::gherkin::{self, FeatureSpec, Scenario};
 use crate::lean_audit::bdd_rules;
+use crate::proof_cache::BUILD_CHANGED;
 use crate::report::{self, SuiteReportEntry, VerifyReport, clip_line, is_shell_safe, strip_ansi};
 use crate::verify::{STOPPED, UNREADABLE, strip_numeric_prefix};
+
+/// What the Axiom Audit says about each compiled file that Lean would not have written.
+pub(crate) const FOREIGN_BUILD: &str = "so nothing is proved. Run `lake clean` in formal/";
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
@@ -75,7 +79,7 @@ codes! {
         "The project changed while `verify` ran, or the verification stamp could not be written",
         "Stop editing the project while `verify` runs";
     Config "BP011" exit 2:
-        "Invalid configuration, or an unknown `--suite`",
+        "Invalid configuration, or an unknown `--spec` or `--suite`",
         "Correct .bluffproof.toml or the option";
     Toolchain "BP012" exit 2:
         "Lean, Lake or the pinned toolchain is missing",
@@ -92,6 +96,9 @@ codes! {
     ProofCache "BP016" exit 2:
         "`--save-proofs` could not save the proofs",
         "Fix the cause in the message";
+    Project "BP017" exit 2:
+        "There is no Bluffproof project in this directory",
+        "Create the project as the message says";
     Feature "BP101" exit 2:
         "A feature or an OpenSpec spec does not parse, or two of them collide",
         "Ask the user to correct the feature";
@@ -125,6 +132,12 @@ codes! {
     Meaning "BP207" exit 11:
         "Lean text means something else than it says, for example through an instance, a hidden hypothesis or a name that hides another",
         "Remove or rename what the message names";
+    TrackedBuild "BP208" exit 11:
+        "Git tracks a file in a build directory of Lake, which could hold another proof",
+        "Run `git rm -r --cached` on the directory, delete it and add it to `.gitignore`";
+    ForeignBuild "BP209" exit 11:
+        "The build directory holds a compiled file that Lean would not have written",
+        "Find out what wrote the file, and run `lake clean` in `formal/`";
     Scenario "BP211" exit 12:
         "The model gives a different result than a scenario",
         "Correct `evaluate` in the Lean model";
@@ -139,7 +152,7 @@ codes! {
         "Fix the test failure in the suite's output";
     Evidence "BP303" exit 13:
         "A suite passed without comparing enough inputs with the oracle",
-        "Make the suite compare the implementation with BLUFFPROOF_ORACLE_BIN";
+        "Make the suite run every parity test, so that it compares the implementation with the oracle";
     ParitySetup "BP304" exit 13:
         "The parity suites could not start, or do not cover every spec",
         "Fix the cause in the message";
@@ -149,6 +162,9 @@ codes! {
     Unscored "BP306" exit 13:
         "`min_percent` is set, but a spec has no strength score",
         "Fix the cause in the message, or take `min_percent` out of the configuration";
+    Range "BP307" exit 13:
+        "The model's result for a compared input is too large for the interface to carry",
+        "Say in the feature what happens for large inputs";
     Weakening "BP401" exit 14:
         "`diff --fail-on-weakening` found something removed, changed or loosened",
         "Ask a human to review the change";
@@ -357,6 +373,7 @@ impl Diagnostic {
             file: None,
             hint: match code {
                 Code::RuleMissing => empty_theorem_hint(message.as_ref()),
+                Code::StaleEdit => check_module_hint(message.as_ref()),
                 _ => None,
             }
             .unwrap_or_else(|| format!("{}.", code.hint())),
@@ -415,6 +432,19 @@ impl Diagnostic {
         }
         out
     }
+}
+
+/// What to do about a check module out of step, which is no matter of one line. `None` for any
+/// other message.
+fn check_module_hint(message: &str) -> Option<String> {
+    let hint = if message.contains("missing paired check module") {
+        "Add the check module that the message names."
+    } else if message.contains("missing `#print axioms") {
+        "Add the line that the message names to the check module."
+    } else {
+        return None;
+    };
+    Some(hint.into())
 }
 
 /// What to do about a theorem that says nothing. `None` when the theorem is missing.
@@ -801,7 +831,12 @@ impl<'a> Index<'a> {
                 } else {
                     format!("formal/{}", message.file)
                 };
-                self.lean_error(Stage::LakeBuild, &file, message.line, &message.text)
+                let mut found =
+                    self.lean_error(Stage::LakeBuild, &file, message.line, &message.text);
+                if !errors {
+                    proved_with_warning(&mut found, &message.text);
+                }
+                found
             })
             .collect();
         found.sort_by_key(|diagnostic| match diagnostic.code {
@@ -902,6 +937,21 @@ impl<'a> Index<'a> {
             })
     }
 
+    /// The feature that a suite recorded a failing input for, or else the one its output names.
+    fn feature_of(&self, shrunk: Option<&(String, Value)>, text: &str) -> Option<&FeatureSpec> {
+        let named = || {
+            let place = |feature: &&FeatureSpec| text.find(&format!("spec {:?}", feature.slug));
+            let named = self
+                .features
+                .iter()
+                .filter(|feature| place(feature).is_some());
+            named.min_by_key(place)
+        };
+        shrunk
+            .and_then(|(slug, _)| self.by_slug(slug))
+            .or_else(named)
+    }
+
     fn suite(&self, suite: &SuiteReportEntry, facts: &SuiteFacts) -> Diagnostic {
         let stage = Stage::OracleParity;
         let name = &suite.language;
@@ -918,17 +968,20 @@ impl<'a> Index<'a> {
                 (Code::Mismatch, format!("its parity test fails for {input}"))
             } else if facts.exited_zero {
                 (Code::Evidence, headline(&text))
+            } else if let Some(problem) = &facts.problem {
+                (Code::Suite, headline(problem))
+            } else if never_started(&text) {
+                (Code::ParitySetup, headline(&text))
             } else {
                 (Code::Suite, failure_line(&text))
             };
             let mut found =
                 Diagnostic::new(stage, code, format!("the {name} suite failed: {message}"));
-            let feature = shrunk.and_then(|(slug, _)| self.by_slug(slug)).or_else(|| {
-                self.features
-                    .iter()
-                    .find(|feature| text.contains(&format!("spec {:?}", feature.slug)))
-            });
-            found.spec = feature.and_then(|feature| located(self.root, feature.title_place()));
+            found.spec = self
+                .feature_of(shrunk, &text)
+                .and_then(|feature| located(self.root, feature.title_place()));
+            explain_missing_module(&mut found);
+            self.explain_go(&mut found);
             return found;
         };
         witness.suite = Some(name.clone());
@@ -950,16 +1003,12 @@ impl<'a> Index<'a> {
                 shown(&witness.actual)
             ),
         );
-        found.hint = format!(
-            "Fix the implementation so that {} gives {}.",
-            shown(&witness.input),
-            shown(&witness.expected)
-        );
+        found.hint = mismatch_hint(&text, &witness, shown);
         let only = match self.features.as_slice() {
             [only] => Some(only),
             _ => None,
         };
-        let feature = shrunk.and_then(|(slug, _)| self.by_slug(slug)).or(only);
+        let feature = self.feature_of(shrunk, &text).or(only);
         if let Some(feature) = feature {
             found.lean = self.model_place(feature);
             found.spec = located(self.root, feature.title_place());
@@ -978,6 +1027,8 @@ impl<'a> Index<'a> {
             }
         }
         explain_output_range(&mut found, &witness);
+        Self::explain_range(&mut found, &witness);
+        self.explain_keys(&mut found, &witness, feature);
         for value in [
             &mut witness.input,
             &mut witness.expected,
@@ -988,6 +1039,242 @@ impl<'a> Index<'a> {
         found.counterexample = Some(witness);
         found
     }
+}
+
+/// What to do about `witness`, which `text` describes.
+fn mismatch_hint(text: &str, witness: &Counterexample, shown: impl Fn(&Value) -> String) -> String {
+    let input = shown(&witness.input);
+    if text.contains(KEEPS_STATE) {
+        format!(
+            "Find what evaluate keeps between calls, such as a global variable or a cache. {input} got the first wrong answer. That input or one before it can have changed the state."
+        )
+    } else if text.contains(PROCESS_ENDED) {
+        format!(
+            "Find out why the process ended. The suite's output can tell. {input} was the last case, but an earlier one can be the cause."
+        )
+    } else {
+        format!(
+            "Fix the implementation so that {input} gives {}.",
+            shown(&witness.expected)
+        )
+    }
+}
+
+/// Follows the input that passed at one time and failed at another.
+pub(crate) const KEEPS_STATE: &str = "So evaluate keeps state between calls, or uses something besides its input, such as a map's order, the time or a random number.";
+
+/// Says that an input may be innocent.
+pub(crate) const PROCESS_ENDED: &str = "The process ended during this case, so no simpler input could be tried. The cause can be an earlier case, for example a goroutine or a thread that it started and that failed later. What the suite printed can tell more.";
+
+impl Index<'_> {
+    /// The model's own result does not fit the interface, so the code is not to blame.
+    fn explain_range(found: &mut Diagnostic, witness: &Counterexample) {
+        let expected = witness.expected.to_string();
+        let Some((_, rest)) = expected.split_once("field 'result.") else {
+            return;
+        };
+        let Some((field, _)) = rest.split_once("' exceeds MAX_SAFE_INT") else {
+            return;
+        };
+        let input = clip_line(&compact(&witness.input), 160);
+        found.code = Code::Range;
+        found.message = format!(
+            "the {} suite compared input {input}, for which the model's own result {field:?} has a magnitude above 9007199254740991, the largest that JSON carries exactly. This says nothing about your code.",
+            witness.suite.as_deref().unwrap_or_default()
+        );
+        found.hint = "Ask the user to add a rule and a scenario to the feature that say what happens for large inputs, such as a cap, then follow it in `evaluate` and in your code.".into();
+    }
+
+    /// An output with other keys than the model's is a matter of the names the adapter returns.
+    fn explain_keys(
+        &self,
+        found: &mut Diagnostic,
+        witness: &Counterexample,
+        feature: Option<&FeatureSpec>,
+    ) {
+        let Some((missing, extra)) = key_differences(&witness.expected, &witness.actual) else {
+            return;
+        };
+        let suite = witness.suite.as_deref().unwrap_or_default();
+        let test = feature.and_then(|feature| {
+            gherkin::harness::generated_tests(self.root, feature)
+                .into_iter()
+                .find(|(tag, _)| tag.eq_ignore_ascii_case(suite))
+                .map(|(_, path)| relative(self.root, &path))
+        });
+        let adapter = test.as_ref().map_or_else(
+            || "the parity test".to_owned(),
+            |path| format!("`evaluate` in {path}"),
+        );
+        found.message = format!(
+            "the {suite} suite: the output for {} has other keys than the model's: missing [{missing}], not in the model [{extra}]",
+            clip_line(&compact(&witness.input), 160)
+        );
+        found.hint = format!(
+            "Return the keys of the feature's output from {adapter}. If your code uses other names, map them there."
+        );
+        found.file = test.map(|file| Location { file, line: None });
+    }
+}
+
+impl Index<'_> {
+    /// Go names the place of what it cannot find or compile.
+    fn explain_go(&self, found: &mut Diagnostic) {
+        let text = &found.message;
+        if text.contains("does not contain main module") || text.contains("go.mod file not found") {
+            found.hint = format!(
+                "The tests are outside the Go module where the command runs. Give the suite a `cwd` in .bluffproof.toml with the go.mod of the tests: {GO_LAYOUTS}"
+            );
+            return;
+        }
+        let Some((before, after)) = text.split_once(".go:") else {
+            return;
+        };
+        let line: usize = match after.split(':').next().map(str::parse) {
+            Some(Ok(line)) => line,
+            _ => return,
+        };
+        let path = before.rsplit(' ').next().unwrap_or_default();
+        let file = format!("{path}.go");
+        let hint = go_import_hint(after)
+            .unwrap_or_else(|| format!("Correct the Go code at {file}:{line}."));
+        found.hint = hint;
+        // A suite with a `cwd` names its files from there.
+        found.file = self.root.join(&file).is_file().then_some(Location {
+            file,
+            line: Some(line),
+        });
+    }
+}
+
+/// The section of the guide about a `go.mod` that is not in the main folder.
+pub(crate) const GO_LAYOUTS: &str =
+    "https://github.com/minikin/bluffproof/blob/main/docs/guides/go.md#other-layouts";
+
+/// What to do about an import that Go cannot resolve.
+fn go_import_hint(error: &str) -> Option<String> {
+    let hint = if let Some((_, rest)) = error.split_once("no required module provides package ") {
+        let package = rest.split([';', ' ']).next().unwrap_or_default();
+        format!(
+            "For a package of your own, correct the path of that import. For one of another module, run `go get {package}`."
+        )
+    } else if error.contains(" is not in std") || error.contains("local import ") {
+        "Import your own package by its full path: the module name in go.mod, then the directory, as in `example.com/shop/cart`.".into()
+    } else if error.contains("missing go.sum entry") {
+        "Run `go mod tidy` in the directory of go.mod, and commit go.mod and go.sum.".into()
+    } else {
+        return None;
+    };
+    Some(hint)
+}
+
+/// Whether `verify` could not start the suite, because of what `Suite::check` found.
+fn never_started(text: &str) -> bool {
+    let missing = text.starts_with("program ") && text.contains(" is missing");
+    missing || text.starts_with("working directory does not exist")
+}
+
+/// The keys `actual` lacks and the ones it has beyond `expected`, when both are outputs and their
+/// keys differ.
+fn key_differences(expected: &Value, actual: &Value) -> Option<(String, String)> {
+    let object = |value: &Value| {
+        let parsed = value.as_str().map_or_else(|| value.clone(), parse_value);
+        match parsed {
+            // A rejection is not an output.
+            Value::Object(map) if !(map.len() == 1 && map.contains_key("error")) => Some(map),
+            _ => None,
+        }
+    };
+    let (expected, actual) = (object(expected)?, object(actual)?);
+    let only = |these: &Map<String, Value>, those: &Map<String, Value>| {
+        let names: Vec<_> = these
+            .keys()
+            .filter(|key| !those.contains_key(*key))
+            .map(|key| format!("{key:?}"))
+            .collect();
+        clip_line(&names.join(", "), 160)
+    };
+    let found = (only(&expected, &actual), only(&actual, &expected));
+    (!found.0.is_empty() || !found.1.is_empty()).then_some(found)
+}
+
+fn compact(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned)
+}
+
+/// Node names the file it cannot import, and wants the extension that bundlers leave out.
+fn explain_missing_module(found: &mut Diagnostic) {
+    let Some((_, rest)) = found
+        .message
+        .split_once("ERR_MODULE_NOT_FOUND]: Cannot find module '")
+    else {
+        return;
+    };
+    let path = Path::new(rest.split('\'').next().unwrap_or_default());
+    let names: Vec<_> = modules_beside(path)
+        .iter()
+        .filter_map(|file| Some(format!("`{}`", file.file_name()?.to_str()?)))
+        .collect();
+    found.hint = if names.is_empty() {
+        "There is no such file: correct the path of that import.".to_owned()
+    } else {
+        format!(
+            "Import {} by its full name: Node does not guess an extension.",
+            names.join(" or ")
+        )
+    };
+}
+
+/// The modules that an import of `path` can have meant: `path` with an extension added, or for a
+/// JavaScript name the TypeScript source it would be built from.
+fn modules_beside(path: &Path) -> Vec<PathBuf> {
+    let added = ["ts", "mts", "cts", "js", "mjs", "cjs"].map(|extension| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".");
+        name.push(extension);
+        PathBuf::from(name)
+    });
+    let source = [("js", "ts"), ("mjs", "mts"), ("cjs", "cts")]
+        .iter()
+        .find(|(built, _)| path.extension().is_some_and(|found| found == *built))
+        .map(|(_, extension)| path.with_extension(extension));
+    added
+        .into_iter()
+        .chain(source)
+        .filter(|file| file.is_file())
+        .collect()
+}
+
+/// A theorem that only draws warnings is proved. `verify` still stops on every warning.
+fn proved_with_warning(found: &mut Diagnostic, lean: &str) {
+    let Some(title) = found.rule.as_deref() else {
+        return;
+    };
+    let warning = lean.lines().next().unwrap_or_default();
+    // Such a theorem is not proved.
+    if found.code != Code::RuleUnproved || lean.contains("sorry") {
+        return;
+    }
+    let unused = warning
+        .split_once("Variable name `")
+        .filter(|(_, rest)| rest.contains("is not explicitly referenced"))
+        .or_else(|| warning.split_once("unused variable `"))
+        .and_then(|(_, rest)| rest.split('`').next());
+    found.code = Code::Build;
+    found.message = clip_text(
+        &format!("rule {title:?} is proved, but Lean warns about its theorem: {warning}"),
+        MESSAGE_BYTES,
+    );
+    found.hint = unused.map_or_else(
+        || "Fix the warning at the named line: `verify` stops on every warning.".to_owned(),
+        |name| {
+            format!(
+                "Remove `{name}` from the theorem's statement, or use it: `verify` stops on every warning."
+            )
+        },
+    );
 }
 
 /// The model's own result is outside a `@range` of the output, so the code is not to blame.
@@ -1019,6 +1306,8 @@ pub(crate) struct SuiteFacts {
     pub(crate) failing: Vec<(String, Value)>,
     /// The runner passed, and `verify` rejected its evidence.
     pub(crate) exited_zero: bool,
+    /// Why `verify` rejected an adapter. An error that the adapter prints then only follows from it.
+    pub(crate) problem: Option<String>,
 }
 
 /// What a model returns for the scenario at `scenario`, counted from zero.
@@ -1115,18 +1404,28 @@ fn headline(text: &str) -> String {
 /// The line of a test log that most likely says why it failed.
 fn failure_line(text: &str) -> String {
     let lines = || text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let found = ["panicked at", "Error: ", "error: ", "FAIL"]
+    let found = ["panicked at", "Error [ERR_", "Error: ", "error: ", "FAIL"]
         .iter()
         .find_map(|word| lines().find(|line| line.contains(word)))
+        // For Go code that cannot be compiled or found, the line with `FAIL` names only the package.
+        .filter(|line| !line.ends_with("[build failed]") && !line.ends_with("[setup failed]"))
+        .or_else(|| lines().find(|line| is_go_error(line)))
         .or_else(|| lines().next_back());
     match found {
         Some(line) if line.ends_with([':', '-']) => {
             let next = lines().skip_while(|other| *other != line).nth(1);
             next.map_or_else(|| line.to_owned(), |next| format!("{line} {next}"))
         }
-        Some(line) => line.to_owned(),
+        // TAP puts a number sign in front of what the test printed.
+        Some(line) => line.trim_start_matches("# ").to_owned(),
         None => "it printed nothing".into(),
     }
+}
+
+/// Whether `line` is an error of the Go compiler: `file.go:9:10: undefined: x`.
+fn is_go_error(line: &str) -> bool {
+    line.split_once(".go:")
+        .is_some_and(|(_, place)| place.starts_with(|ch: char| ch.is_ascii_digit()))
 }
 
 /// Fills in what a failed `verify` tells people, agents and scripts, and returns its exit code.
@@ -1187,18 +1486,8 @@ fn stage_diagnostics(
         }
         return found;
     }
-    // Lean had no chance to judge the project.
-    let stopped = body
-        .lines()
-        .find(|line| line.starts_with(STOPPED) || line.starts_with(UNREADABLE))
-        .filter(|_| {
-            matches!(
-                stage,
-                Stage::LakeBuild | Stage::KernelCheck | Stage::AxiomAudit
-            )
-        });
-    if let Some(line) = stopped {
-        return Failure::at(stage, Code::Internal)(line).diagnostics(root);
+    if let Some((code, message)) = not_judged(stage, body) {
+        return Failure::at(stage, code)(message).diagnostics(root);
     }
     match stage {
         Stage::ForbiddenScan => index().forbidden(body),
@@ -1212,6 +1501,28 @@ fn stage_diagnostics(
         Stage::OracleParity => suite_diagnostics(&index(), report),
         _ => Vec::new(),
     }
+}
+
+/// The failures where Lean had no chance to judge the project, with the line that says why.
+fn not_judged(stage: Stage, body: &str) -> Option<(Code, &str)> {
+    if !matches!(
+        stage,
+        Stage::LakeBuild | Stage::KernelCheck | Stage::AxiomAudit
+    ) {
+        return None;
+    }
+    body.lines().find_map(|line| {
+        if line.starts_with(STOPPED) || line.starts_with(UNREADABLE) {
+            Some((Code::Internal, line))
+        } else if line.starts_with(BUILD_CHANGED) {
+            Some((Code::Stamp, line))
+        } else if line.contains(FOREIGN_BUILD) {
+            let message = line.strip_prefix("uncaught exception: ").unwrap_or(line);
+            Some((Code::ForeignBuild, message))
+        } else {
+            None
+        }
+    })
 }
 
 fn suite_diagnostics(index: &Index<'_>, report: &VerifyReport) -> Vec<Diagnostic> {
@@ -1292,7 +1603,7 @@ fn next_action(root: &Path, config_path: Option<&Path>, first: &Diagnostic) -> S
             |module| format!("bluffproof verify --proof-only --spec {module}"),
         ),
         Code::Strength | Code::Unscored => "bluffproof verify --require-suites".to_owned(),
-        Code::Mismatch | Code::Suite | Code::Evidence => {
+        Code::Mismatch | Code::Range | Code::Suite | Code::Evidence => {
             let suite = first
                 .counterexample
                 .as_ref()
@@ -1667,7 +1978,7 @@ end Specs.Shipping
     }
 
     #[test]
-    fn a_killed_lean_process_is_an_error_and_not_a_bad_proof() {
+    fn a_run_that_could_not_judge_the_proofs_does_not_call_them_bad() {
         for (text, code, decision) in [
             (
                 "partial\nThe process ended with signal: 9 (SIGKILL). Memory ran out.",
@@ -1678,6 +1989,16 @@ end Specs.Shipping
                 "Lean could not read the compiled modules, so nothing is proved.\nStack overflow",
                 Code::Internal,
                 Decision::Error,
+            ),
+            (
+                "the build output changed during the run, so nothing is proved.",
+                Code::Stamp,
+                Decision::Error,
+            ),
+            (
+                "uncaught exception: a compiled module imports «../Low», a name that can stand for another file, so nothing is proved. Run `lake clean` in formal/, or `bluffproof verify --fresh`.",
+                Code::ForeignBuild,
+                Decision::Failed,
             ),
             (
                 "Specs.Shipping proves nothing: it needs at least one theorem about its model",
@@ -1781,6 +2102,100 @@ end Specs.Shipping
         assert_eq!(empty_theorem_hint("rule 1 has no theorem"), None);
     }
 
+    /// What a suite that printed `detail` is reported as.
+    fn suite_failure(detail: &str) -> Diagnostic {
+        let entry = SuiteReportEntry {
+            language: "Python".into(),
+            command: "true".into(),
+            passed: false,
+            duration_ms: 1,
+            detail: detail.into(),
+            oracle_replies: None,
+            suite_reported_comparisons: None,
+            comparison_mode: None,
+        };
+        let index = Index {
+            root: Path::new("."),
+            features: Vec::new(),
+            model_values: &[],
+        };
+        index.suite(&entry, &SuiteFacts::default())
+    }
+
+    #[test]
+    fn a_model_result_too_large_for_the_interface_does_not_blame_the_code() {
+        let found = suite_failure(
+            "counterexample input: {\"value\":4503599627370496}\nexpected: {\"error\":\"field 'result.result' exceeds MAX_SAFE_INT (9007199254740991)\"}\nactual: {\"result\":9007199254740992}",
+        );
+        assert_eq!(found.code, Code::Range);
+        assert!(found.message.contains("4503599627370496"), "{found:?}");
+        assert!(
+            found.message.contains("says nothing about your code"),
+            "{found:?}"
+        );
+        assert!(found.message.contains("has a magnitude above"), "{found:?}");
+        assert!(!found.hint.contains("No setting"), "{found:?}");
+        assert!(
+            !found.hint.starts_with("Fix the implementation"),
+            "{found:?}"
+        );
+        assert!(found.counterexample.is_some());
+    }
+
+    #[test]
+    fn a_wrong_output_key_is_named() {
+        let found = suite_failure(
+            "counterexample input: {\"total\":1}\nexpected: {\"fee\":7}\nactual: {\"free\":7}",
+        );
+        assert_eq!(found.code, Code::Mismatch);
+        assert!(
+            found
+                .message
+                .contains("missing [\"fee\"], not in the model [\"free\"]"),
+            "{found:?}"
+        );
+        assert!(found.hint.contains("the parity test"), "{found:?}");
+        // A rejection is not an output with other keys.
+        let found = suite_failure(
+            "counterexample input: 1\nexpected: {\"error\":\"no\"}\nactual: {\"fee\":7}",
+        );
+        assert!(
+            found.hint.starts_with("Fix the implementation"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_module_that_node_cannot_find_is_the_headline() {
+        let project = tempfile::tempdir().expect("project");
+        let src = project.path().join("src");
+        fs::create_dir(&src).expect("src");
+        for file in ["twice.ts", "price.calc.ts"] {
+            fs::write(src.join(file), "").expect("module");
+        }
+        let failure = |import: &str| {
+            let path = src.join(import);
+            suite_failure(&format!(
+                "TAP version 13\n#     throw new ERR_MODULE_NOT_FOUND(\n# Error [ERR_MODULE_NOT_FOUND]: Cannot find module '{}' imported from /p/tests/a.ts\nnot ok 1\n  error: 'test failed'",
+                path.display()
+            ))
+        };
+        let found = failure("twice");
+        assert!(found.message.contains("Cannot find module"), "{found:?}");
+        for (import, name) in [
+            ("twice", "twice.ts"),
+            ("price.calc", "price.calc.ts"),
+            ("twice.js", "twice.ts"),
+        ] {
+            let hint = failure(import).hint;
+            assert!(hint.starts_with(&format!("Import `{name}` by")), "{hint}");
+        }
+        for import in ["gone", "gone.ts"] {
+            let hint = failure(import).hint;
+            assert!(hint.starts_with("There is no such file"), "{hint}");
+        }
+    }
+
     #[test]
     fn a_forged_oracle_reply_is_missing_evidence_and_not_a_counterexample() {
         let entry = SuiteReportEntry {
@@ -1798,6 +2213,7 @@ end Specs.Shipping
         let facts = SuiteFacts {
             failing: Vec::new(),
             exited_zero: true,
+            problem: None,
         };
         let index = Index {
             root: Path::new("."),
@@ -1807,6 +2223,121 @@ end Specs.Shipping
         let found = index.suite(&entry, &facts);
         assert_eq!(found.code, Code::Evidence);
         assert_eq!(found.counterexample, None);
+    }
+
+    fn failed_suite(detail: &str, facts: &SuiteFacts) -> Diagnostic {
+        let entry = SuiteReportEntry {
+            language: "Go".into(),
+            command: "go test".into(),
+            passed: false,
+            duration_ms: 1,
+            detail: detail.into(),
+            oracle_replies: None,
+            suite_reported_comparisons: None,
+            comparison_mode: None,
+        };
+        let index = Index {
+            root: Path::new("."),
+            features: Vec::new(),
+            model_values: &[],
+        };
+        index.suite(&entry, facts)
+    }
+
+    #[test]
+    fn the_first_line_names_the_cause_and_not_what_follows_from_it() {
+        let facts = SuiteFacts::default();
+        for (output, cause) in [
+            (
+                "FAIL\tx/tests/a [setup failed]\nFAIL\n# x/tests/a\ntests/a/adapter_test.go:3:8: no required module provides package y; to add it:\n\tgo get y",
+                "to add it: go get y",
+            ),
+            (
+                "FAIL\t./tests/... [setup failed]\nFAIL\n# ./tests/...\npattern ./tests/...: directory prefix tests does not contain modules",
+                "pattern ./tests/...: directory prefix",
+            ),
+            (
+                "FAIL\tx/tests/a [build failed]\nFAIL\ntests/a/adapter_test.go:3:8: undefined: z",
+                "undefined: z",
+            ),
+        ] {
+            let found = failed_suite(output, &facts);
+            assert!(found.message.contains(cause), "{}", found.message);
+            assert_eq!(found.code, Code::Suite);
+        }
+        let refusal = "the go adapter of spec \"a\" failed: an answer has the id 0";
+        let facts = SuiteFacts {
+            problem: Some(refusal.into()),
+            ..SuiteFacts::default()
+        };
+        let found = failed_suite(
+            &format!("{refusal}\n\nBrokenPipeError: [Errno 32] Broken pipe"),
+            &facts,
+        );
+        assert_eq!(found.code, Code::Suite);
+        assert!(found.message.ends_with(refusal), "{}", found.message);
+    }
+
+    #[test]
+    fn a_go_test_that_cannot_run_has_a_next_step() {
+        let at = "tests/a/adapter_test.go:3:8:";
+        for (output, code, hint) in [
+            (
+                "program go is missing; install Go 1.21 or later".to_owned(),
+                Code::ParitySetup,
+                "Fix the cause in the message.",
+            ),
+            (
+                "FAIL\t./tests/... [setup failed]\nFAIL\n# ./tests/...\npattern ./tests/...: directory prefix tests does not contain main module or its selected dependencies".to_owned(),
+                Code::Suite,
+                "Give the suite a `cwd`",
+            ),
+            (
+                format!("# x/tests/a\n{at} no required module provides package x/crat; to add it:\n\tgo get x/crat\nFAIL\tx/tests/a [setup failed]\nFAIL"),
+                Code::Suite,
+                "correct the path of that import. For one of another module, run `go get x/crat`.",
+            ),
+            (
+                format!("{at} package cart is not in std (/go/src/cart)\nFAIL\tx/tests/a [setup failed]"),
+                Code::Suite,
+                "the module name in go.mod",
+            ),
+            (
+                format!("{at} missing go.sum entry for module providing package y; to add:\n\tgo get -t x\nFAIL\tx/tests/a [setup failed]"),
+                Code::Suite,
+                "go mod tidy",
+            ),
+            (
+                format!("# x/tests/a [x/tests/a.test]\n{at} undefined: z\nFAIL\tx/tests/a [build failed]\nFAIL"),
+                Code::Suite,
+                "Correct the Go code at tests/a/adapter_test.go:3.",
+            ),
+        ] {
+            let found = failed_suite(&output, &SuiteFacts::default());
+            assert_eq!(found.code, code, "{found:?}");
+            assert!(found.hint.contains(hint), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn the_hint_does_not_ask_to_fix_an_input_that_can_be_innocent() {
+        let facts = SuiteFacts::default();
+        for (note, hint) in [
+            (KEEPS_STATE, "keeps between calls"),
+            (PROCESS_ENDED, "why the process ended"),
+            ("", "Fix the implementation so that {\"n\":1} gives 2"),
+        ] {
+            let text = format!(
+                "counterexample input: {{\"n\":1}}\nexpected: 2\nactual: 3\n{note}\nseed: 1"
+            );
+            let found = failed_suite(&text, &facts);
+            assert_eq!(found.code, Code::Mismatch);
+            assert!(found.hint.contains(hint), "{}", found.hint);
+            assert_eq!(
+                found.hint.contains("Fix the implementation"),
+                note.is_empty()
+            );
+        }
     }
 
     #[test]
