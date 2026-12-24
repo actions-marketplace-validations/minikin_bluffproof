@@ -563,7 +563,10 @@
               "moduleName",
               "status",
               "suites",
+              "candidates",
               "undecided",
+              "leftOut",
+              "harmless",
               "notRun",
               "untried",
               "faults"
@@ -611,6 +614,74 @@
               "decidedEveryRun": {
                 "type": "integer"
               },
+              "candidates": {
+                "type": "integer"
+              },
+              "leftOut": {
+                "type": "integer"
+              },
+              "harmless": {
+                "type": "integer"
+              },
+              "minPercent": {
+                "type": "integer"
+              },
+              "untestedParts": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["reason", "kind", "part", "definition"],
+                  "properties": {
+                    "reason": {
+                      "enum": ["noFault", "neverTrue", "neverFalse", "neverTaken"]
+                    },
+                    "kind": {
+                      "enum": ["condition", "case", "value", "call"]
+                    },
+                    "part": {
+                      "type": "string"
+                    },
+                    "definition": {
+                      "type": "string"
+                    },
+                    "file": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              },
+              "notCovered": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["reason", "kind", "part", "definition"],
+                  "properties": {
+                    "reason": {
+                      "enum": ["notChanged", "neverTrue", "neverFalse", "neverTaken"]
+                    },
+                    "kind": {
+                      "enum": ["condition", "case", "value", "call"]
+                    },
+                    "part": {
+                      "type": "string"
+                    },
+                    "definition": {
+                      "type": "string"
+                    },
+                    "file": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              },
               "notRun": {
                 "type": "integer"
               },
@@ -647,6 +718,7 @@
                       "enum": [
                         "noInput",
                         "didNotFinish",
+                        "doesNotFit",
                         "rejected",
                         "notBuilt",
                         "crashed"

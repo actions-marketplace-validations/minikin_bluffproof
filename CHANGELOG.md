@@ -176,7 +176,15 @@ Files and toolchain:
   min_percent = 90` makes it a requirement for features, with exit code 13: `BP305` for a lower score
   and `BP306` for a spec without one. It is refused for hand-written specs, whose inputs can change
   from run to run. A fault that could not be tested is listed and counts as not noticed for the
-  threshold. `[strength] enabled = false` turns the score off.
+  threshold. The report also names up to five undecided faults, and says how many there are when a
+  run reaches the threshold. An expression that a type repeats, as in `Fin (size n)`, is changed in all
+  places together. If a part of the model has a fault that does not fit and none that was compared, a
+  run with a threshold fails with `BP306`, names the part and says what to do about it. The same goes
+  for a limit that no input reaches, such as a refusal after 300 calls when no tested sequence is that
+  long. The report names such a limit without a threshold, too. For information it also names calls of
+  Lean's functions that no fault says anything about, and other places that no input reached. The
+  JSON report has a count for every fault of the model. `[strength] enabled = false` turns the score
+  off.
 - `.bluffproof.toml` can state the version of its format with `version = 1`. Another version is
   refused.
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a

@@ -304,46 +304,71 @@ These are the faults:
 | Part of the model | Fault |
 |---|---|
 | `≤`, `<`, `≥`, `>`, `=`, `≠`, `==`, `!=` | The neighbouring or opposite comparison |
+| `compare a b` and other functions that give an `Ordering` | Equal values count as less, or as greater |
+| `isLE`, `isGE`, `Nat.ble` and the like | The neighbouring or opposite one |
+| `Ordering.then`, `Ordering.swap` | The first value alone |
 | `∧`, `∨`, `&&`, `\|\|`, `List.any`, `List.all` | The other one |
 | A condition | Always true, always false |
 | `+`, `-`, `*`, `/`, `%`, `min`, `max` | Another operation |
 | A number | One more, one less |
 | A text, a character, an enum value, `some` | Another text, character or value, `none` |
 | `{ s with field := value }` | The field keeps its old value |
-| A case of a `match` | The result of another case |
+| A case of a `match` | The result of another case, with simple values for variables that only that case has |
 
 Every definition and instance of the project that `evaluate` uses is changed, not those of Lean and
 not what a `deriving` clause writes. For a `@stateful` feature these are `init`, `observe`, the
-functions of the commands and what they use. An input is then a whole sequence. Up to 100 faults are tried for each spec, spread evenly over
+functions of the commands and what they use, but not `step`, `runFrom` and `evaluate`, which
+`compile` writes. An input is then a whole sequence. Where a type has `≤` and no `<`, the neighbour of
+`a ≤ b` is `a ≤ b ∧ ¬b ≤ a`. A number that is part of a type, such as the 3 in
+`Vector Nat 3`, is not changed, because no program can get it wrong. A condition of the project such
+as `Good n` is changed where the model decides it. Up to 100 faults are tried for each spec, spread evenly over
 the model.
 
 A change can break a proof next to it, as in `if h : n < 5 then ...`. `verify` runs such a copy
-without its proofs, so the fault is tried like any other.
+without its proofs, so the fault is tried like any other. Where the code of Lean relies on such a proof,
+as an index into a list does, the copy first checks that it still holds. If it does not, the
+changed model has no answer, and the fault shows as
+`{"error":"a value is outside of its bounds"}`. This happens where the copy makes such a value, so a
+fault that breaks a bound counts as noticed even if the rest of the model does not use that value.
+
+A type can repeat a condition of the model: in `Fin.last (if a ≤ 3 then 0 else 7)` it is also a part
+of the type of the result. The same goes for any other expression, such as the size in `Fin (size n)`.
+`verify` then changes all copies in the definition together, also those in its own type and in the
+types that the calls of the definition repeat.
 
 A fault counts as **noticed** when the changed model gives another answer than the model on an
 input that the suite compared, and as **missed** when only another input shows the difference. All
-others are **undecided**, and `11 of 12 faults noticed` leaves them out:
+others are **undecided**, and the percentage leaves them out. The report says so for those that
+do not fit: `11 of 12 faults noticed, 2 undecided; 3 more could not be tried and do not count`.
 
 | `reason` | Meaning |
 |---|---|
 | `noInput` | No tried input shows a difference. The change may mean the same, or `verify` did not find the input that shows it. |
 | `didNotFinish` | The changed model took more than 20 times the steps of the model on an input, mostly in a loop, and no other input shows a difference |
+| `doesNotFit` | The change does not fit the types around it, so `verify` did not try it. It could still be a mistake in an implementation. |
 | `rejected` | The changed model breaks a proof, and it is not safe to run it without that proof |
 | `crashed` | The changed model crashed or needed too much memory |
 | `notBuilt` | Lean could not compile the changed model |
 
-`verify` could not test the last three. The report names them, because an input may well show them:
+`verify` could not test the last three, which count as not noticed for a [threshold](#threshold). After 11 crashes in one spec it does not try the rest, which
+counts in `notRun` without an entry in the list. The report names five of each kind. Conditions that
+became always true or always false come first among the undecided ones: maybe no input ever tried
+that condition both ways. No fault is lost: the noticed, the missed, the undecided and those not
+tried make up all faults of the model. Where a suite compares all inputs, faults that change no
+answer are in `harmless` of the JSON report.
 
 ```text
   Not tested, rejected by Lean: `i < rates.size` became `i ≤ rates.size`
     in Specs.Freight.evaluate, formal/Specs/Freight.lean:22
-  Undecided and left out: 2 without an input that shows a difference
+  Undecided: the condition `input.grams = 700` became always false
+    in Specs.Freight.evaluate, formal/Specs/Freight.lean:24
+  Undecided and left out: 1 without an input that shows a difference
 ```
 
 To find an input that shows a fault, `verify` changes the compared inputs, and looks for the limit of
 each condition between two inputs where the condition differs. It can overlook a limit when all
-inputs it tried lie on one side of it. An input outside a [`@range`](gherkin.md#number-ranges)
-never counts, because the oracle refuses it.
+inputs it tried lie on one side of it, or when it matters only in a small range of numbers. An input
+outside a [`@range`](gherkin.md#number-ranges) never counts, because the oracle refuses it.
 
 With several suites, each has its own score, and a fault is listed when any of them misses it. The
 report lists five faults of each kind, and the [JSON report](json-report.md#strength-score) all of them.
@@ -374,7 +399,43 @@ A fault that `verify` could not test counts as not noticed: nothing says that th
 other undecided faults are not in the percentage. Many of them change nothing that an input could
 show, so with them even a perfect suite could miss the threshold. Faults that were not tried because
 the model has more than 100 are not in it either. So 100 percent does not mean that every
-fault is noticed. The report shows how many were left out.
+fault is noticed. The first line of the score says how many are left out:
+
+```text
+Strength: 6 of 6 faults noticed, 2 undecided; 13 more could not be tried and do not count
+  Every run notices at least 100% of the faults that count (`min_percent = 90`)
+```
+
+A threshold also fails with the code `BP306` when a part of the model has faults that do not fit or
+that could not be tested, and no fault of the same part was compared. No score says anything about
+a mistake there. A part is any expression that faults change: a condition, arithmetic, a case of a
+`match` or a constant. These rules say what counts:
+
+- A fault was compared when an input showed it, noticed or missed, or when it ran on all inputs there
+  are. An undecided fault does not count: it can be in code that changes nothing.
+- A fault inside an expression is one of that expression, too.
+- A fault in a function such as `isFree` is also one of the condition `isFree (n + 1)`, but not of its
+  argument `n + 1`.
+- Two parts that say the same, here or in another definition, count as one.
+
+The message names the part and what to do about it:
+
+- For a condition, call a definition of its own that returns `Bool`:
+
+  ```lean
+  def isFree (total : Nat) : Bool := decide (total ≥ 300)
+  ```
+
+- For a value, give it a name and use that in the types, too:
+
+  ```lean
+  def slotCount (days : Nat) : Nat := days * 2
+  def slots (days : Nat) : Vector Nat (slotCount days) := Vector.ofFn fun day => day.val
+  ```
+
+- For a case of a `match` whose type says which case it is, there is no such way. No result of another
+  case fits there. Write the `match` so that all cases give the same type, or leave out
+  `min_percent`. A list that has its length in its type is an example.
 
 With a threshold, a spec without a percentage fails the run with the code `BP306`, whatever the
 cause: there is no score, no suite compared the spec, or no fault was decided. The message names the
@@ -385,6 +446,55 @@ know which of them come again. The same code could pass once and fail once. So `
 `min_percent` with exit code 2 when a hand-written spec is among the selected ones. In a project with
 both kinds, put the threshold in a second configuration file and check the features with it, for
 example `bluffproof verify --config ci/strength.toml --spec Shipping`.
+
+### Limits that no input reaches
+
+A model can refuse after 300 calls while no tested sequence is that long. Then an implementation
+without the limit passes, and the faults around it are only undecided, like those that change
+nothing. So `verify` also looks whether an input gets to each place of the model: whether each
+condition was true and false, and each case of a `match` was taken. The report names a fixed limit
+that no input reached:
+
+```text
+  Not tested by any input: `300 ≤ state.hits` was never true
+    in Specs.Quota.onHit, formal/Specs/Quota.lean:52
+```
+
+With a threshold this is a `BP306` too. Add a scenario or a saved input that gets there, or make the
+limit a value of the input or the setup, so that a scenario can choose a small one. A condition that
+no input can meet at all does not belong in the model.
+
+This counts for a comparison with a number that does not depend on the input. The number is above 1, and
+the comparison is in a stateful model, or in `evaluate` and not about the result of another definition.
+Every other place that no input reached can be right, such as the case of an empty list that never comes
+up. The report names it, but it fails nothing. Only the inputs that every run compares count, and those
+that `verify` finds from them.
+
+### What the score says nothing about
+
+`verify` changes operators, comparisons, conditions, cases, constants and the like. It has no fault
+for most functions of Lean, such as `Nat.gcd a b`. If no fault inside or around such a call was
+compared, the report names it. This is information and fails nothing:
+
+```text
+  Not changed: `Nat.gcd input.a input.b`
+    in Specs.Fee.evaluate, formal/Specs/Fee.lean:21
+  Not reached, which can be right: `items.isEmpty` was never true
+    in Specs.Fee.total, formal/Specs/Fee.lean:14
+```
+
+One call stands for all calls of the same function in a definition. Constructors, conversions between
+types of numbers and lists, instances and `pure` are not in the list, because they only pass values on.
+
+These limits remain, and the report shows them only as undecided faults or not at all:
+
+- A compared fault around a call can be a coarse one. For `if isOlder a b then`, with a function of
+  Lean that `verify` has no fault for, always true and always false are the only faults.
+- A fault at the exact limit can be undecided while other faults of the same condition were noticed.
+  Then nothing compared the two sides of the limit. Look at the undecided faults of a condition
+  before you rely on a high percentage.
+- A fault that does not fit is in the report. It fails a threshold only if no other fault of the same
+  part was compared.
 
 ### When there is no score
 
