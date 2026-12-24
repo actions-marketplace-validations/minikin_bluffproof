@@ -2,6 +2,7 @@
 mod adapter;
 mod build_output;
 mod cached;
+mod cargo_lock;
 mod fresh;
 mod lake_outputs;
 mod lean_tools;
@@ -1312,6 +1313,7 @@ fn verify_and_stamp(
         snapshot_excluding_lake_outputs(root, config_path, &outputs, lake_outputs.as_ref())
     };
     let before = should_stamp.then(|| {
+        cargo_lock::write_missing(root, (!opts.proof_only).then_some(plan));
         materialize_empty_lake_manifest(root, lake_config.as_ref().ok()).and_then(|()| snapshot())
     });
     if let Some(Ok(snapshot)) = &before {
@@ -1684,7 +1686,12 @@ fn check_strength(
     };
     let found = crate::strength::shortfall(&report.strength, &compared_modules(specs), min_percent);
     let code = match (found.unscored.is_empty(), found.below.is_empty()) {
-        (true, true) => return 0,
+        (true, true) => {
+            for spec in &mut report.strength {
+                spec.min_percent = Some(min_percent);
+            }
+            return 0;
+        }
         (true, false) => Code::Strength,
         (false, _) => Code::Unscored,
     };

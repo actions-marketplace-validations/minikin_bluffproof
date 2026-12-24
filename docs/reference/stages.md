@@ -370,11 +370,14 @@ instead of counting replies another spec produced.
 
 After every other check has passed, `verify` puts small faults into copies of the model and counts
 how many of them the compared inputs would notice. [Strength score](evidence.md#strength-score)
-says which faults it tries and how to read the result.
+says which faults it tries and how to read the result. It also warns when
+[no rule or scenario excludes a fault](evidence.md#answers-that-the-rules-leave-open). That warning
+never fails a run.
 
 The score cannot turn a failure into a pass. It starts only when nothing has failed, runs in a
 process of its own, and changes neither the evidence nor the proof cache. When it cannot be
 computed, the result of the run stays as it was and the report says why there is no score. The one
 way it can fail a run is `[strength] min_percent`: the stage is then `Strength`, the exit code 13, and
 no verification stamp is written. The code is `BP305` for a score that is too low and `BP306` for a
-spec without one. [Threshold](evidence.md#threshold) has the details.
+spec without one, with a part of the model that no compared fault changes, or with a limit that no
+input reaches. [Threshold](evidence.md#threshold) has the details.

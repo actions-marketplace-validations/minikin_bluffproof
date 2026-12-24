@@ -16,8 +16,9 @@ It finds disagreements. It does not prove the real code correct.
 
 Say so and stop when:
 
-- the result depends on time, network, files, randomness or shared state, and you cannot pass
-  that in as a value and get the result back as a value
+- the result depends on time, network, files or randomness that you cannot pass in as a value. For
+  state that changes between calls, use
+  [`@stateful`](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/guides/stateful.md)
 - the inputs or outputs are decimals. Money in cents and percentages as whole numbers are fine
 - the rules cannot be stated more simply than the code, or nobody can approve them
 - the code is not Rust, TypeScript, JavaScript, Python or Go, or runs on Windows without WSL2
@@ -273,7 +274,7 @@ bluffproof verify --require-suites
 ```
 
 `PASSED` with an `[ok]` line that counts the comparisons means done. In a script, add `--format json`
-and accept only `"decision": "passed"`. Exit code 0 can also mean `not_checked`, when no code was
+and accept only `"decision": "passed"`. Exit code 0 can also mean `not_checked`: no code was
 compared. If the code refuses to pay
 the whole balance (`<` where rule 2 needs `<=`), it prints this:
 
@@ -286,17 +287,20 @@ Counterexample (Python suite)
 
 `Expected` is the model, `Actual` is the code. Check the input against the approved rules by hand:
 
-- The code breaks a rule: that is a real bug. Show the input to the human and fix the code, unless
+- The code breaks a rule: a real bug. Show the input to the human and fix the code, unless
   they asked you not to change it.
-- The model breaks a rule: fix the model. A theorem was too weak, so strengthen it too.
+- The model breaks a rule: fix the model. Strengthen the theorem that was too weak.
 - The rules do not settle it: ask the human.
 
 Then run the command again. Keep the inputs it saved in `specs/corpus/`.
 
+`No rule or scenario excludes these faults` shows two answers. Decide the same way. Do not change the
+feature.
+
 ## Step 8: check yourself and report
 
-Break the production code on purpose, see `verify` fail, and undo it. After your very last edit to
-any file, run `bluffproof verify --require-suites` again, and only then write your report. If the
+Break the production code, see `verify` fail, and undo it. After your last edit, run
+`bluffproof verify --require-suites` again, then write your report. If the
 human wants a commit, include `specs/`, `formal/`, `tests/` and the agent files. [CI setup](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/guides/github-action.md)
 
 Tell the human, in plain words and without Lean:
@@ -306,7 +310,7 @@ Tell the human, in plain words and without Lean:
 - **Tested:** the code agreed with the model on the number of inputs in the `[ok]` line. This is
   strong evidence, not a proof.
 - **Trusted:** the rules are what they want, and the adapter calls the real code. Name both files,
-  so that they can look. Name everything you left out or assumed.
+  so they can look. Name everything you left out or assumed.
 
 ## When something fails
 

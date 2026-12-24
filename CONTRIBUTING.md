@@ -60,9 +60,9 @@ just verify-examples  # or: mise run verify-examples
 
 `verify-examples` builds the CLI and runs
 [scripts/verify-examples.sh](scripts/verify-examples.sh), which runs
-`bluffproof verify --require-suites` in all seven projects under `examples/`, plus
+`bluffproof verify --require-suites` in all eight projects under `examples/`, plus
 `bluffproof compile --check` in `examples/bdd-access`, `examples/bdd-rate-limit`,
-`examples/go-rate-limit` and `examples/openspec-shipping`,
+`examples/go-rate-limit`, `examples/openspec-shipping` and `examples/python-lease`,
 `bluffproof agents --check` in `examples/bdd-rate-limit`,
 `cargo fmt --check` and `cargo clippy` in the Rust examples, `gofmt` and `go vet` in the Go
 example, and `tsc --noEmit` in the
@@ -70,8 +70,8 @@ TypeScript example.
 
 CI, in [.github/workflows/ci.yml](.github/workflows/ci.yml), runs `fmt`, `lint` and `doc`,
 builds the CLI, runs the repository's own Action against it with `require-suites: "true"`,
-and then runs `verify-examples`. The Rust tests run at the same time on three other machines, each
-with one part of [scripts/test-part.sh](scripts/test-part.sh): `parity`, `proofs` and `rest`. A new
+and then runs `verify-examples`. The Rust tests run at the same time on four other machines, each
+with one part of [scripts/test-part.sh](scripts/test-part.sh): `parity`, `proofs`, `score` and `rest`. A new
 test file belongs to `rest` until you list it in another part. In a pull request the parts also
 record coverage, which the [CRAP check](#complex-code-needs-tests) then reads. On macOS, CI
 verifies the Rust example and runs a part of the same tests: a pull request runs `system`, the tests that depend
