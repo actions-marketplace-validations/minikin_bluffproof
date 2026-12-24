@@ -135,6 +135,26 @@ Files and toolchain:
 
 ### Added
 
+- `@range(minutes, 0..525600)` in a feature or an OpenSpec capability gives the numbers that a field
+  can hold, both ends included. Parity tests stay inside and always try both ends, the oracle
+  refuses other numbers, and theorems still hold for every number. Nothing outside is compared, so
+  `verify` lists each range in its reports (`ranges` in JSON), and `diff` lists a new or narrower
+  one as a possible weakening. See [Number ranges](docs/reference/gherkin.md#number-ranges).
+- `verify` reads the numbers and short strings in the Rust, TypeScript, JavaScript and Python code
+  behind each parity adapter and compares the implementation at each of them, so a branch such as
+  `if minutes == 777` is found. The report says how many there were, and how many could not be tried
+  or not in every field (`codeConstants` in JSON). See
+  [Constants from the code](docs/reference/evidence.md#constants-from-the-code).
+- After a pass, `verify` makes small faults in copies of the model and reports how many of them the
+  compared inputs would notice, such as `Strength: 11 of 12 faults noticed`. For each missed fault it
+  names the change and an input that catches it. The JSON report has them in `strength`. The score is
+  on by default, adds about 2 seconds on the examples, and fails no run. `[strength]
+  min_percent = 90` makes it a requirement for features, with exit code 13: `BP305` for a lower score
+  and `BP306` for a spec without one. It is refused for hand-written specs, whose inputs can change
+  from run to run. A fault that could not be tested is listed and counts as not noticed for the
+  threshold. `[strength] enabled = false` turns the score off.
+- `.bluffproof.toml` can state the version of its format with `version = 1`. Another version is
+  refused.
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a
   prompt to paste, and `llms.txt` lists the documents.
 - `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written specs,
@@ -250,6 +270,23 @@ Files and toolchain:
   directory with Lake's record of it, and takes nothing from Lake's shared artifact cache. It
   fails when it cannot read a directory of Lean sources, and when `Cargo.toml` keeps Cargo from
   running a generated parity test.
+- `verify` refuses compiled parts that do not belong to a module, such as an empty
+  `Order.olean.private` that something put beside `Order.olean`. `leanchecker` read the proofs from
+  that part, so a wrong proof in `Order.olean` passed, also with `--no-cache` and in CI when
+  `formal/.lake` came from a cache.
+- `verify` refuses compiled declarations that `leanchecker` accepts without looking at them, such as
+  a constructor that is stored under another name. Lean does not write them, but someone who can
+  write to `formal/.lake` could prove anything with one.
+- `verify` refuses an `import` that is a path, such as `import «/data/Order»` or
+  `import Init.«../Order»`. Lean reads any compiled file through one, and `verify` could take it for
+  a module of Lean that needs no check. So a project with a compiled file could pass with a wrong
+  proof, also with `--fresh`, and the file could run code before the first check.
+- `verify` refuses build output that Git tracks, in `.lake` or in the `buildDir` of
+  `formal/lakefile.toml`. Lake uses a compiled file again when the record beside it fits, and a
+  commit could bring both. Then a wrong proof passed, or the file ran code during the build. If you
+  commit such a directory, remove it with `git rm -r --cached` and add it to `.gitignore`.
+- `verify` refuses a module of the project that shares its first name with one of Lean, such as
+  `Lake.Version`, before the build instead of after it, also when only the letter case differs.
 - No command passes escape sequences from the project to the terminal.
 - The GitHub Action puts `human` and `json` reports into a code block, so text printed by a test
   cannot render as Markdown there. It refuses a toolchain that is not an official Lean release, and

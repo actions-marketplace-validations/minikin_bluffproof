@@ -65,13 +65,22 @@ of this, so `verify` records what the oracle was asked, reads what the test repo
 asks the oracle for the same inputs again to compare the two itself.
 
 Random inputs rarely hit the one value where `>` and `>=` differ. So `verify` reads the constants
-in the model and in the theorems and has the test try the values on both sides of each. It adds
+in the model, in the theorems and in your code and has the test try the values on both sides of each. It adds
 your scenarios, the failing inputs of earlier runs, and 1,000 generated inputs. When all fields
-are booleans or enums and there are at most 1,000 combinations, it tries all of them.
+are booleans, enums or numbers with a small range and there are at most 1,000 combinations, it tries all of them.
 
 [Parity evidence](../reference/evidence.md) has the minimums and the full input rules.
 
-<!-- pending: strength score, stateful testing -->
+## How much the inputs would notice
+
+A pass says that no compared input showed a difference. It does not say whether the inputs could
+have shown one. So after a pass `verify` breaks the model on purpose, one small change at a time,
+and counts how many of these faults the compared inputs notice. For each one they miss, it names the
+change and an input that would catch it. This says something about the tests, not about your code,
+so it fails no run unless you set a threshold.
+[Strength score](../reference/evidence.md#strength-score) has the details.
+
+<!-- pending: stateful testing -->
 
 ## One oracle process per suite
 

@@ -17,7 +17,10 @@ use crate::diagnostics::{
     SuiteFacts, parse_value,
 };
 
+use crate::gherkin::inputs::code::CodeConstants;
 use crate::proof_cache::Source;
+use crate::strength::{self, SpecStrength};
+use crate::verify::RouteInputs;
 
 /// Safe ceiling below GitHub's 65,536-character PR comment limit.
 ///
@@ -345,6 +348,87 @@ impl OpenSpecReport {
     }
 }
 
+/// A `@range` of a checked feature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RangeReport {
+    /// The spec module.
+    pub(crate) spec: String,
+    pub(crate) field: String,
+    pub(crate) min: i64,
+    pub(crate) max: i64,
+    /// Whether the feature has the field in its input, its output or both.
+    pub(crate) input: bool,
+    pub(crate) output: bool,
+}
+
+impl RangeReport {
+    fn summary(&self) -> String {
+        let Self {
+            spec,
+            field,
+            min,
+            max,
+            ..
+        } = self;
+        if self.input {
+            format!(
+                "{spec} compares `{field}` only from {min} to {max}; nothing outside is compared"
+            )
+        } else {
+            format!("{spec} allows the model to return `{field}` only from {min} to {max}")
+        }
+    }
+}
+
+/// The lines that name every range, with a last one for those that do not fit.
+fn range_lines(ranges: &[RangeReport]) -> Vec<String> {
+    const LISTED: usize = 50;
+    let listed = ranges.iter().take(LISTED);
+    let mut lines: Vec<_> = listed
+        .map(|range| clip_line(&range.summary(), 400))
+        .collect();
+    if ranges.len() > LISTED {
+        let more = group_digits(ranges.len() - LISTED);
+        lines.push(format!("{more} more, listed in the JSON report"));
+    }
+    lines
+}
+
+fn counted(count: usize, noun: &str) -> String {
+    let end = if count == 1 { "" } else { "s" };
+    format!("{} {noun}{end}", group_digits(count))
+}
+
+/// One line on the constants from the code, or `None` when no spec looked for any.
+fn code_summary(specs: &[CodeConstants]) -> Option<String> {
+    let sum = |count: fn(&CodeConstants) -> usize| specs.iter().map(count).sum::<usize>();
+    let (numbers, texts) = (sum(|spec| spec.numbers), sum(|spec| spec.texts));
+    let mut out = format!(
+        "{} and {} gave {} more inputs",
+        counted(numbers, "number"),
+        counted(texts, "text"),
+        group_digits(sum(|spec| spec.inputs)),
+    );
+    for (count, label) in [
+        (sum(|spec| spec.left_out), "constant"),
+        (sum(|spec| spec.skipped_files), "file"),
+    ] {
+        if count > 0 {
+            let _ = write!(out, "; {} left out", counted(count, label));
+        }
+    }
+    let partly = sum(|spec| spec.partly_tried);
+    if partly > 0 {
+        let _ = write!(
+            out,
+            "; {} not tried in every field",
+            counted(partly, "constant")
+        );
+    }
+    (!specs.is_empty()).then_some(out)
+}
+
 /// What the proof cache did in a run that used one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -455,9 +539,19 @@ pub(crate) struct VerifyReport {
     /// Set when the project keeps `OpenSpec` specs, so the ones left out are named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) openspec: Option<OpenSpecReport>,
+    /// The number ranges of the checked features. Nothing outside them is compared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) ranges: Vec<RangeReport>,
+    /// The constants of the production code that became inputs, by spec.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) code_constants: Vec<CodeConstants>,
     /// Set when the run looked for its proofs in a cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) proof_cache: Option<ProofCacheReport>,
+    /// The strength score of each spec that a suite compared. Information, unless the project sets
+    /// a threshold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) strength: Vec<SpecStrength>,
     pub(crate) failure_excerpt: Option<String>,
     pub(crate) specs: Vec<SpecReportEntry>,
     pub(crate) suites: Vec<SuiteReportEntry>,
@@ -486,6 +580,9 @@ pub(crate) struct VerifyReport {
     /// By suite name.
     #[serde(skip)]
     pub(crate) suite_facts: BTreeMap<String, SuiteFacts>,
+    /// What each suite compared, in the order of `suites`.
+    #[serde(skip)]
+    pub(crate) suite_inputs: Vec<RouteInputs>,
     /// What the models return for scenarios whose examples do not build.
     #[serde(skip)]
     pub(crate) model_values: Vec<ModelValue>,
@@ -606,6 +703,9 @@ impl Shrink for VerifyReport {
             ("specs", self.specs.len(), passed),
             ("suites", self.suites.len(), items),
             ("warnings", self.warnings.len(), items),
+            ("ranges", self.ranges.len(), items),
+            ("codeConstants", self.code_constants.len(), items),
+            ("strength", self.strength.len(), items),
         ] {
             if length > kept {
                 self.omitted.insert(list.to_owned(), length - kept);
@@ -627,6 +727,15 @@ impl Shrink for VerifyReport {
             }
         }
         self.shrink_suites(bytes, items);
+        self.ranges.truncate(items);
+        self.code_constants.truncate(items);
+        let ranges = self
+            .ranges
+            .iter_mut()
+            .flat_map(|range| [&mut range.spec, &mut range.field]);
+        for name in ranges.chain(self.code_constants.iter_mut().map(|code| &mut code.spec)) {
+            *name = clip_line(name, bytes);
+        }
         for names in [
             &mut self.not_run.specs,
             &mut self.not_run.suites,
@@ -638,6 +747,10 @@ impl Shrink for VerifyReport {
             }
         }
         self.shrink_openspec(bytes, items);
+        self.strength.truncate(items);
+        for spec in &mut self.strength {
+            spec.shrink(bytes, items);
+        }
     }
 }
 
@@ -862,6 +975,9 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     for suite in &report.suites {
         render_human_suite(&mut out, suite);
     }
+    for line in strength::lines(&report.strength) {
+        let _ = writeln!(out, "  {line}");
+    }
     if let Some(ms) = report.total_duration_ms {
         let _ = writeln!(out, "  Duration: {}", format_duration(ms));
     }
@@ -924,6 +1040,12 @@ fn render_human_settings(out: &mut String, report: &VerifyReport) {
     }
     if let Some(openspec) = &report.openspec {
         let _ = writeln!(out, "  OpenSpec: {}", openspec.summary("in this run"));
+    }
+    for line in range_lines(&report.ranges) {
+        let _ = writeln!(out, "  Range: {line}");
+    }
+    if let Some(constants) = code_summary(&report.code_constants) {
+        let _ = writeln!(out, "  Constants from the code: {constants}");
     }
     if let Some(left_out) = report.not_run.summary() {
         let _ = writeln!(out, "  Not run: {left_out}");
@@ -1331,6 +1453,17 @@ fn render_pass_body(report: &VerifyReport, stages: [Stage; 5], budget: usize) ->
             escape_text(&openspec.summary("in this run"))
         ));
     }
+    if !report.ranges.is_empty() {
+        let lines = range_lines(&report.ranges);
+        let lines: Vec<_> = lines.iter().map(|line| escape_text(line)).collect();
+        body.push(&format!("> [!NOTE]\n> Ranges: {}.\n", lines.join(".<br>")));
+    }
+    if let Some(constants) = code_summary(&report.code_constants) {
+        body.push(&format!(
+            "> [!NOTE]\n> Constants from the code: {}.\n",
+            escape_text(&constants)
+        ));
+    }
     if let Some(left_out) = report.not_run.summary() {
         body.push(&format!(
             "> [!NOTE]\n> Not run: {}.\n",
@@ -1338,6 +1471,7 @@ fn render_pass_body(report: &VerifyReport, stages: [Stage; 5], budget: usize) ->
         ));
     }
     body.push(&render_scorecard(report));
+    body.push(&render_strength(report));
     let matrix = render_matrix(report, body.remaining.saturating_sub(1));
     body.push(&matrix);
     body.text
@@ -2053,6 +2187,9 @@ fn render_scorecard(report: &VerifyReport) -> String {
         group_digits(suites_passed),
         group_digits(report.suites.len()),
     );
+    if let Some(summary) = strength::summary(&report.strength) {
+        let _ = writeln!(out, "| **Strength** | | {} |", escape_text(&summary));
+    }
     if report.toolchain_in_project == Some(true) {
         let path = report.toolchain_path.as_deref().unwrap_or_default();
         let _ = writeln!(
@@ -2062,6 +2199,19 @@ fn render_scorecard(report: &VerifyReport) -> String {
         );
     }
     out
+}
+
+/// The faults that the suites missed, as plain text, because they quote the model.
+fn render_strength(report: &VerifyReport) -> String {
+    let lines = strength::lines(&report.strength);
+    if lines.len() < 2 {
+        return String::new();
+    }
+    let text = clip_line(&lines.join("\n"), 8_000);
+    format!(
+        "<details><summary>Strength of the compared inputs</summary>\n\n{}\n</details>\n",
+        fenced("text", &text)
+    )
 }
 
 fn specs_evidence(report: &VerifyReport) -> String {
@@ -2475,7 +2625,7 @@ fn format_duration(ms: u64) -> String {
     }
 }
 
-fn group_digits(value: usize) -> String {
+pub(crate) fn group_digits(value: usize) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {
@@ -2914,6 +3064,27 @@ mod tests {
         assert!(render_human(&report).contains(line));
         assert!(render_markdown(&report).contains("Not run: specs Specs.S0"));
         assert!(report.to_json().contains("\"notRun\""));
+    }
+
+    #[test]
+    fn constants_that_were_not_tried_are_named_in_every_report() {
+        let mut report = passing_report();
+        report.code_constants = vec![CodeConstants {
+            numbers: 91,
+            left_out: 3,
+            partly_tried: 90,
+            inputs: 3_000,
+            ..CodeConstants::default()
+        }];
+        let line = "Constants from the code: 91 numbers and 0 texts gave 3,000 more inputs; 3 constants left out; 90 constants not tried in every field";
+        assert!(render_human(&report).contains(line));
+        let comment = render_pr_comment(&report, MARKER);
+        assert!(comment.contains(line), "{comment}");
+        let json = report.to_json();
+        assert!(
+            json.contains("\"leftOut\"") && json.contains("\"partlyTried\""),
+            "{json}"
+        );
     }
 
     #[test]
