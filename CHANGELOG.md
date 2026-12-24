@@ -102,6 +102,9 @@ Lean code and Lake settings:
 
 Parity:
 
+- **Breaking:** a project with a `go.mod` at its root and Gherkin features needs a Go parity test, and
+  `verify` runs `go test` for it. Run `bluffproof compile` and connect the test. If the project tests
+  the feature in another language only, name its commands in `[suites]`.
 - **Breaking:** run `bluffproof compile` once to update the generated parity tests. A sampled
   feature needs one comparison for each scenario, each guided or saved input and each of the 1,000
   generated inputs, and at least 200 distinct inputs instead of 16.
@@ -135,6 +138,16 @@ Files and toolchain:
 
 ### Added
 
+- `verify` checks Go code. `bluffproof init <slug> --bdd --lang go` and `compile --lang go` write a
+  test that uses only the standard library, with Go types for the inputs and outputs of the feature.
+  The [Go guide](docs/guides/go.md) and [examples/go-rate-limit](examples/go-rate-limit) show it.
+- The [adapter protocol](docs/reference/adapter-protocol.md) connects a test in any language. The test
+  answers inputs that `verify` sends over a local socket. `verify` picks the inputs, compares the
+  outputs and finds the simplest failing input. Each suite gets a token that the test has to
+  repeat. After a failure, the next run on the same computer sends the same inputs again. In JSON
+  reports these suites have the `comparisonMode` `runner`.
+- When no suite is selected, `verify` names a manifest in a subfolder and the `[suites]` table that
+  it needs.
 - `@range(minutes, 0..525600)` in a feature or an OpenSpec capability gives the numbers that a field
   can hold, both ends included. Parity tests stay inside and always try both ends, the oracle
   refuses other numbers, and theorems still hold for every number. Nothing outside is compared, so
@@ -328,6 +341,7 @@ Files and toolchain:
 
 ### Fixed
 
+- Ctrl-C and SIGTERM remove the temporary directories of `verify`.
 - Error messages name the cause and the next step. Outside a project, `verify` and `doctor` say
   that there is none (new code `BP017`, exit 2) instead of failing to read `formal/`, and
   `compile` installs nothing there.
@@ -346,6 +360,8 @@ Files and toolchain:
   longer blames the implementation. A wrong output key is named, a module that Node cannot
   find is the headline of the failure, and a number a feature cannot hold is reported at the
   line of its step.
+- A suite whose program or working directory is missing is `BP304`, not a failed test (`BP302`).
+  Where Go cannot compile the test or find an import, the report names the line and what to do.
 - A theorem without parameters whose conclusion starts with `∀`, or has several parts that do, is
   accepted, as are statements about `inputs.map evaluate`.
 - Generated TypeScript tests work with fast-check 3, 4 and 5. Version 5 has neither the default

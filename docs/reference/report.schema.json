@@ -481,7 +481,8 @@
               "comparisonMode": {
                 "enum": [
                   "suite_reported",
-                  "suite_assertions"
+                  "suite_assertions",
+                  "runner"
                 ]
               }
             }
