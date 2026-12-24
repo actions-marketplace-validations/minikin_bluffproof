@@ -48,6 +48,12 @@ structure Spec where
   skip : Array Nat
   /-- The shortest inputs first, because they explain a fault best. -/
   compared : Array Compared
+  /-- The text of the module, for the check of its rules. -/
+  source : String
+  /-- The faults that an earlier process showed, each with its input. -/
+  shown : Array (Nat × Json)
+  /-- Whether to look for the theorems about a fault that all of them accept. -/
+  names : Bool
 
 private def readCompared (json : Json) : Except String Compared := return {
   input := ← json.getObjVal? "input"
@@ -67,7 +73,11 @@ private def readSpec (json : Json) : Except String Spec := do
     nextFault := ← nat "nextFault"
     nextLimit := ← nat "nextLimit"
     skip := ← (← (← json.getObjVal? "skip").getArr?).mapM (·.getNat?)
-    compared := ← (← (← json.getObjVal? "compared").getArr?).mapM readCompared }
+    compared := ← (← (← json.getObjVal? "compared").getArr?).mapM readCompared
+    source := ← (← json.getObjVal? "source").getStr?
+    names := ← (← json.getObjVal? "names").getBool?
+    shown := ← (← (← json.getObjVal? "shown").getArr?).mapM fun fault => do
+      return (← (← fault.getObjVal? "index").getNat?, ← fault.getObjVal? "input") }
 
 /-! ## Limits -/
 
@@ -574,7 +584,8 @@ private unsafe def Prepared.compileBase (prepared : Prepared) : IO (Except Strin
   return .error (first?.getD "")
 
 private inductive Compiled where
-  | done (model : Runnable)
+  /-- `env` holds the copies. -/
+  | done (model : Runnable) (env : Environment)
   | rejected
   | failed
 
@@ -586,11 +597,11 @@ private unsafe def Prepared.compile (prepared : Prepared) (tag : String) (site :
   let compileAs (style : Style) := prepared.compileAs style tag (some (site, changed))
   if style.keepsProofs && !changed.getUsedConstants.contains ``lcProof then
     match ← compileAs style with
-    | .ok (model, _) => return .done model
+    | .ok (model, env) => return .done model env
     | .error error => unless isAboutProof error do return .failed
   unless allowsNoProofs do return .rejected
   match ← compileAs { style with keepsProofs := false } with
-  | .ok (model, _) => return .done model
+  | .ok (model, env) => return .done model env
   | .error error => return if isAboutProof error then .rejected else .failed
 
 private def prepare (env : Environment) (isProject : Name → Bool) (module : Name) :
@@ -918,10 +929,10 @@ private unsafe def Scoring.sharedEdges (scoring : Scoring) (site : Name) (alone 
   let compile (tag : String) (term : Expr) := do
     -- A condition without parts is the model itself.
     if let some (_, body) := bodyOf scoring.prepared.source site then
-      if body == term then return .done scoring.model
+      if body == term then return .done scoring.model scoring.prepared.env
     scoring.prepared.compile s!"{tag}{edges.size}" site term
   let found ← match ← compile "alone" alone, ← compile "always" always with
-    | .done alone, .done always => do
+    | .done alone _, .done always _ => do
       let test (input : Json) := return (← holds? alone always input).map toString
       let find := findEdges scoring.model test scoring.pool
       let found ← find scoring.inputs 1
@@ -1037,16 +1048,19 @@ private def printFault (spec : Spec) (env : Environment) (index : Nat) (site : N
   print "fault" <| [("spec", toJson spec.id), ("index", toJson index), ("parts", toJson parts)]
     ++ place spec env site ++ texts
 
+private def parsed (text : String) : Json := (Json.parse text).toOption.getD (.str text)
+
+private def Answer.json : Answer → Json
+  | .ok answer => parsed answer
+  | .error message => Json.mkObj [("error", .str message)]
+
 private def printStatus (kind : String) (spec : Spec) (index : Nat) (status : Status) : IO Unit := do
-  let parsed (text : String) := (Json.parse text).toOption.getD (.str text)
   let status := match status with
     | .harmless => [("status", .str "harmless")]
     | .undecided reason => [("status", .str "undecided"), ("reason", .str reason)]
     | .found noticed everyRun repeatable witness => [("status", .str "found"), ("noticed", toJson noticed),
       ("everyRun", toJson everyRun), ("repeatable", toJson repeatable), ("input", witness.input),
-      ("model", parsed witness.expected), ("fault", match witness.actual with
-        | .ok answer => parsed answer
-        | .error message => Json.mkObj [("error", .str message)])]
+      ("model", parsed witness.expected), ("fault", witness.actual.json)]
   print kind <| [("spec", toJson spec.id), ("index", toJson index)] ++ status
 
 /-! ## Parts without a test
@@ -1189,7 +1203,7 @@ private def seenKey? (env : Environment) (site : Name) (fault : Fault) : IO (Opt
 private unsafe def Scoring.isReached? (scoring : Scoring) (tag : String) (site : Name) (mark : Fault) (term : Expr) :
     IO (Option Bool) := do
   unless mark.fits do return none
-  let .done marked ← scoring.prepared.compile tag site term | return none
+  let .done marked _ ← scoring.prepared.compile tag site term | return none
   leavable do
     if (← scan 1 0 marked (scoring.fixed.map fun (compared, probe) => ({ compared with suites := 1 }, probe))).witness?.isSome then
       return true
@@ -1399,8 +1413,24 @@ private unsafe def checkCopies (spec : Spec) (model : Runnable) (compared : Arra
     return .error "the model takes too many steps for the compared inputs"
   return .ok probes
 
-/-- Scores one spec. Returns how many calls ran out of steps. -/
-private unsafe def score (env : Environment) (isProject : Name → Bool) (spec : Spec) (stopped : Nat) : IO Nat := do
+/-- A fault that every run shows with the same input. -/
+private structure Shown where
+  index : Nat
+  input : Json
+  /-- Holds the changed model, unless an earlier process compiled it. -/
+  env? : Option Environment
+
+/-- What is left of a score for the check of the rules. -/
+private unsafe structure Scored where
+  scoring : Scoring
+  isProject : Name → Bool
+  faults : Array (Name × Fault × Expr)
+  shown : Array Shown
+
+/-- Scores one spec. Returns how many calls ran out of steps. `next` runs after the score is
+complete, so that nothing it does can change it. -/
+private unsafe def score (env : Environment) (isProject : Name → Bool) (spec : Spec) (stopped : Nat)
+    (next : Scored → IO Nat) : IO Nat := do
   print "start" [("spec", spec.id)]
   let unavailable (reason : String) := do
     print "unavailable" [("spec", spec.id), ("reason", .str reason)]
@@ -1459,7 +1489,8 @@ private unsafe def score (env : Environment) (isProject : Name → Bool) (spec :
     spec, prepared, model, fixed, rest, inputs, pool, conditions := searched
     variations := ← IO.mkRef none, edges := ← IO.mkRef {}, steps := ← IO.mkRef none : Scoring }
   let mut stopped := stopped
-  let mut shown := {}
+  let mut shown := spec.shown.map fun (index, input) => { index, input, env? := none : Shown }
+  let mut seen := {}
   for index in [spec.nextFault:kept.size] do
     if stopped ≥ maxStopped then
       print "restart" [("spec", spec.id), ("index", index)]
@@ -1472,19 +1503,22 @@ private unsafe def score (env : Environment) (isProject : Name → Bool) (spec :
     let status ← match ← prepared.compile s!"fault{index}" site term with
       | .rejected => pure (.undecided "rejected")
       | .failed => pure (.undecided "notBuilt")
-      | .done changed =>
+      | .done changed env =>
         let status ← scoring.judge site fault changed (printStatus "partly" spec index)
         if ← isWaiting then stopped := stopped + 1
+        if let .found _ _ true witness := status then
+          shown := shown.push { index, input := witness.input, env? := some env }
         pure status
     printStatus "result" spec index status
     if status matches .found .. then
-      if let some key ← seenKey? env site fault then shown := shown.insert key
+      if let some key ← seenKey? env site fault then seen := seen.insert key
   -- With all inputs there are, a place that none reaches does not matter.
-  unless spec.complete do scoring.reportUnreached env marks shown
+  unless spec.complete do scoring.reportUnreached env marks seen
   print "done" [("spec", spec.id)]
-  return stopped
+  let faults := kept.map fun (site, fault, term, _) => (site, fault, term)
+  return stopped + (← next { scoring, isProject, faults, shown })
 
-unsafe def run (args : List String) : IO UInt32 := do
+private unsafe def runWith (next : Scored → IO Nat) (args : List String) : IO UInt32 := do
   let [path] := args | throw <| IO.userError "expected one input file"
   -- The first line names all specs. Each other line holds one, and is read when its turn comes.
   let file ← IO.FS.Handle.mk path .read
@@ -1505,7 +1539,7 @@ unsafe def run (args : List String) : IO UInt32 := do
   let mut stopped := 0
   for _ in modules do
     let spec ← IO.ofExcept (Json.parse (← file.getLine) >>= readSpec)
-    stopped ← score env isProject spec stopped
+    stopped ← score env isProject spec stopped next
   print "complete" []
   -- Threads that ran out of steps never end.
   IO.Process.exit 0

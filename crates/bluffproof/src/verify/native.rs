@@ -78,6 +78,7 @@ pub(super) const STRENGTH: Program = Program {
         include_str!("../lean_audit/common.lean"),
         include_str!("../lean_audit/strength_faults.lean"),
         include_str!("../lean_audit/strength.lean"),
+        include_str!("../lean_audit/strength_rules.lean"),
         "\nunsafe def main := Strength.run\n"
     ),
     repeated: true,

@@ -198,7 +198,9 @@ This lock never expires. No scenario of the feature shows that, and no single co
 - 1,000 random sequences of up to 50 commands, in which values come back or move by one
 
 After a pass, the [strength score](../reference/evidence.md#strength-score) says how many small faults
-in `init`, `observe` and the functions of the commands these sequences would notice.
+in `init`, `observe` and the functions of the commands these sequences would notice. The check for
+[answers that the rules leave open](../reference/evidence.md#answers-that-the-rules-leave-open) does not
+look at stateful features, so read what each rule promises.
 
 A mistake that needs a longer sequence, or values that none of these reach, can pass. The proof
 covers what the rules say, and only for the model.

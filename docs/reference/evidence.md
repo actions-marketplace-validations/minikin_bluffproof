@@ -373,6 +373,14 @@ outside a [`@range`](gherkin.md#number-ranges) never counts, because the oracle 
 With several suites, each has its own score, and a fault is listed when any of them misses it. The
 report lists five faults of each kind, and the [JSON report](json-report.md#strength-score) all of them.
 
+A full score says little when there was little to notice. A model without a condition or a constant has
+few places for a fault, or none. With fewer than three decided faults, one more line says so. It is no
+warning:
+
+```text
+  0 faults change an answer of Specs.Total: the score says nothing about this spec
+```
+
 ### Threshold
 
 A lower score is information. To make it a requirement, set a threshold:
@@ -460,9 +468,10 @@ that no input reached:
     in Specs.Quota.onHit, formal/Specs/Quota.lean:52
 ```
 
-With a threshold this is a `BP306` too. Add a scenario or a saved input that gets there, or make the
-limit a value of the input or the setup, so that a scenario can choose a small one. A condition that
-no input can meet at all does not belong in the model.
+With a threshold this is a `BP306` too. Add a [saved input](#saved-failing-inputs) or a scenario that
+gets there, or make the limit a value of the input or the setup, so that a scenario can choose a small
+one. For a list of more than about 100 items, save the input: Lean cannot check such a scenario unless
+you raise `maxRecDepth`. If no input can get there, remove the condition.
 
 This counts for a comparison with a number that does not depend on the input. The number is above 1, and
 the comparison is in a stateful model, or in `evaluate` and not about the result of another definition.
@@ -521,11 +530,134 @@ What a full score does not show: that the code is right, that the rules are righ
 faults would be noticed. A fault in your code that resembles no small change in the model, such as
 a special case for one value, is not among them.
 
+### Answers that the rules leave open
+
+A proof shows that the model follows its theorems. It does not show that a theorem says all that its
+rule says. For the rule "A longer stay costs 2 per started hour, at most 20", the theorem `fee ≤ 20`
+also holds for a model that charges nothing for a whole day. So `verify` also puts each fault that
+every run decides into the theorems and scenarios of the module, and evaluates them. When none of
+them is false for the faulty model, the report shows it:
+
+```text
+Strength: 28 of 28 faults noticed
+  No rule or scenario excludes these faults. All were tried together, as far as the tried inputs show:
+    `input.minutes + 59` became `input.minutes + 58`
+      in Specs.Parking.evaluate, formal/Specs/Parking.lean:24
+      For {"minutes":61,"resident":true}: the model gives {"fee":2}, the fault {"fee":1}
+      Together, rule "A longer stay costs 2 per started hour, at most 20" (line 67) and 1 more allow both answers.
+    Is the second answer wrong? Then a rule or its proof is too weak: tell your agent which answer is right.
+    Is it fine? Then there is nothing to do. The owner of the feature decides this, not an agent.
+```
+
+The model may be right all the same. The warning says that nothing but the model decides this answer,
+so a wrong model would have been proven too. When both answers are fine, leave it.
+
+A fault has one of these results, which the [JSON report](json-report.md#strength-score) counts:
+
+| Result | Meaning |
+|---|---|
+| `contradicted` | A theorem or scenario is false for the faulty model. This is certain. |
+| `accepted` | None is false for any tried values, and each one that the fault can reach was evaluated completely for the input that shows it. Only this result gives a warning. |
+| `unclear` | None is false, but one that could be was not evaluated, or only in part. The report lists these statements in `unread` with the cause, and the text below says when that happens. Or the faulty model gives no answer for one of the values: it does not end within the limit of steps, or it ends the program. |
+| `untried` | It was not checked. It has no input that every run compares or that `verify` builds from those, or the score left it out, or its change does not fit the types around it, or the time ran out. |
+
+The report names a theorem only when some other value of a changed field would make it false for this
+input. So `input.total ≤ 5000 ∨ (evaluate input).review = true` is not named for a total of 5000: it
+allows any answer there. `verify` tries up to 60 other values for each field. When it finds no such
+theorem, the report says so. When that search does not end, the report names every theorem that says
+something about the input.
+
+A fault that changes a condition in several places at once is one fault here too. With
+[`@range`](gherkin.md#number-ranges), the shown input always lies in the range. The theorems hold for every
+number, so one that speaks about numbers outside can still contradict a fault.
+
+The values come from up to about 400 inputs, half of them the shortest, from the answers to them, and
+from the constants of the model. A fault that is `unclear` in any case is tried with a quarter of them. Of the accepted faults that change the same fields, the report shows
+the one with the shortest input. The text lists up to two for each spec and four in all. One more line
+counts the faults without an answer:
+
+```text
+  Not known whether the rules exclude 5 faults: 2 unclear, 3 untried. --format json has the causes.
+```
+
+`verify` warns only when it is certain that the public theorems allow the second answer. It must know
+all that each of them says about the input that shows the fault. The variables of a theorem can be:
+
+- the input, or its fields, as in `(evaluate { a, b }).sum = a + b`. Patterns such as
+  `{ input with resident := false }`, `item :: rest` and `some limit` work too.
+- a value with few choices, such as a `Bool`.
+- an item or a place of a list, with a condition such as `item ∈ input.items`,
+  `place < input.items.length` or `input.items[place]? = some item`. With `input.items[place]? = none`
+  there is no end to the places. Where it says the same, use `place = input.items.length`.
+- a value that a condition gives, such as `evaluate input = output` or `member = { guest with member := true }`.
+
+A theorem with any other variable, such as `k` in `input.total = 37 * k + r → ...`, can still contradict
+a fault. When it does not, the fault is `unclear`, because the right value may not have been tried. With
+`input.total / 37` in place of `k`, there is an answer.
+
+A theorem can also compare the answers for several inputs, as in
+`evaluate input = evaluate { a := input.b, b := input.a }`. `verify` then takes the input that shows the
+fault for each of these calls in turn, and does the same for up to 7 further inputs that the theorems lead
+to. It has to find the variables from the input, which works for the patterns above. When it cannot, or
+when there are more inputs, the fault is `unclear` unless a theorem contradicts it.
+
+These kinds of rules stay undecided in this way, also when they are too weak. A fault that they do
+not contradict is `unclear`:
+
+| Kind | Example |
+|---|---|
+| A step by a fixed amount | `(evaluate { total := input.total + 100 }).fee = (evaluate input).fee + 2` |
+| A place after the end of a list | `input.items[place]? = none → ...` |
+| `∃` or `match` around the answer | `∃ fee, (evaluate input).fee = some fee ∧ fee ≤ 20` |
+| An order between inputs | `a.total ≤ b.total → (evaluate a).fee ≤ (evaluate b).fee` |
+| Any limit | `9 ≤ limit → (evaluate input).fee ≤ limit` |
+| Inputs that agree in a field | `member.total = guest.total → (evaluate member).fee ≤ (evaluate guest).fee` |
+| A second input from a function | `(evaluate (promote guest)).fee = 0`. Write `{ guest with member := true }` instead |
+| A list of inputs | `∀ order ∈ orders, (evaluate order).fee ≤ 20` |
+
+The same holds for a fault in a definition that `evaluate` uses, when a public theorem is about this
+definition. Private theorems do not count as rules. When only they say what the definition does, `verify`
+cannot tell whether the rules are too weak, and the fault is `unclear`.
+
+So no warning does not mean that every rule is strong enough. `unread` names the statements that Lean
+could not evaluate. It can be empty, for example when a statement calls `evaluate` through a helper.
+
+Lean cannot evaluate a statement about all numbers inside a conclusion, such as `∀ n, f n ≤ f (n + 1)`,
+or one with `∃` without a list to search. A theorem whose conditions no tried value meets is in
+`unread` too. A statement that reads an array with the help of a proof is not evaluated for a fault that
+breaks a proof, because it could read outside of the array. The check changes only what the score
+changes, so it says nothing about logic outside of its faults, or about a spec without a score.
+
+Like the score, the check counts steps, so a busy computer does not change its result. Two limits of
+time remain for what steps do not count, such as a loop in a function that only a theorem uses: 5
+seconds for one evaluation and 20 seconds for a spec. A fault that needed more counts as `untried`,
+never as another result, and the report says so:
+
+```text
+  Not checked whether the rules of Specs.Parking exclude 3 faults: the time ran out. Another run may check them.
+```
+
+The check does not look at the rules of a [`@stateful`](../guides/stateful.md) feature. They are about
+each state that commands can lead to, and most of a state shows in no answer. So a fault that breaks a
+rule only through the state could look as if no rule excluded it. The report has one line for each such
+feature, and never a warning:
+
+```text
+  Not checked whether the rules of Specs.Lease exclude the faults: this check does not look at the rules of a @stateful feature
+```
+
+The result of the check is a warning. It fails no run, is not part of `min_percent`, and changes neither the evidence nor
+the proof cache. `[strength] enabled = false` turns it off together with the score. A fault that
+ends the program costs only itself. When a statement does so for the proven model, or faults of
+the spec end more than 10 processes in the score and this check together, the score stays and the
+report says that the rules were not checked.
+
 ### What it costs
 
 On the examples of this repository, with one spec each, the score adds 1 to 2 seconds to a run, and
 about 4 seconds when nothing is cached. The 36 specs in `specs/`, each compared by three suites,
-take about 30 seconds more on four cores. Turn it off with `[strength] enabled = false` where that is
+take about 30 seconds more on four cores. Checking the rules adds about 15 percent to the
+computing time of the score on these specs. Turn both off with `[strength] enabled = false` where that is
 too long.
 
 ## Saved failing inputs

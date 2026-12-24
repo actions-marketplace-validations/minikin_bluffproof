@@ -1,6 +1,8 @@
 //! The strength score in the reports: how many small faults in the model the inputs that the
 //! suites compared would notice. `verify::strength` computes it.
 
+pub(crate) mod rules;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -12,6 +14,8 @@ use crate::spec_diff::sanitize;
 
 const LISTED: usize = 5;
 const VALUE: usize = 300;
+/// With fewer decided faults, a report says that the score of a spec means little.
+const FEW: usize = 3;
 
 /// The score of one spec.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +60,9 @@ pub(crate) struct SpecStrength {
     pub(crate) not_covered: Vec<UntestedPart>,
     /// The faults that a suite missed or that are undecided.
     pub(crate) faults: Vec<FaultReport>,
+    /// Whether the rules and scenarios notice the faults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rules: Option<rules::RuleCheck>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +257,7 @@ impl SpecStrength {
             untested_parts: Vec::new(),
             not_covered: Vec::new(),
             faults: Vec::new(),
+            rules: None,
         }
     }
 
@@ -269,6 +277,9 @@ impl SpecStrength {
         self.faults.truncate(items);
         for fault in &mut self.faults {
             fault.shrink(bytes, items);
+        }
+        if let Some(rules) = &mut self.rules {
+            rules.shrink(bytes, items);
         }
     }
 }
@@ -371,6 +382,8 @@ pub(crate) fn lines(specs: &[SpecStrength]) -> Vec<String> {
         not_run_lines(specs, &mut lines);
         unreached_lines(specs, &mut lines);
         undecided_lines(specs, &mut lines);
+        few_lines(specs, &mut lines);
+        lines.extend(rules::lines(specs));
         not_covered_lines(specs, &mut lines);
     } else if specs
         .iter()
@@ -396,6 +409,32 @@ pub(crate) fn lines(specs: &[SpecStrength]) -> Vec<String> {
 
 fn more(count: usize, what: &str, indent: &str) -> Option<String> {
     (count > LISTED).then(|| format!("{indent}and {} more {what}", group_digits(count - LISTED)))
+}
+
+/// The specs whose score rests on few faults or on none. It is no warning, but without it a full
+/// score would look like a good result.
+fn few_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
+    let decided = |spec: &SpecStrength| match (spec.status, spec.suites.first()) {
+        (StrengthStatus::NoFaults, _) => Some(0),
+        (StrengthStatus::Scored, Some(suite)) => Some(suite.noticed + suite.missed),
+        _ => None,
+    };
+    let few: Vec<_> = specs
+        .iter()
+        .filter_map(|spec| Some((spec, decided(spec).filter(|&count| count < FEW)?)))
+        .collect();
+    for (spec, count) in few.iter().take(LISTED) {
+        let module = clip_line(&spec.module_name, 80);
+        let (changes, says) = match count {
+            0 => ("0 faults change".to_owned(), "nothing"),
+            1 => ("Only 1 fault changes".to_owned(), "little"),
+            _ => (format!("Only {count} faults change"), "little"),
+        };
+        lines.push(format!(
+            "  {changes} an answer of {module}: the score says {says} about this spec"
+        ));
+    }
+    lines.extend(more(few.len(), "specs with few faults", "  "));
 }
 
 fn missed_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
@@ -425,6 +464,9 @@ fn missed_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
                 shown(&found.fault)
             ));
             lines.push(match &found.saved_inputs {
+                Some(file) if longest_list(&found.input) > LONG_LIST => {
+                    format!("    Add this input as a line of {file}. Its list is too long for a scenario with the usual limits of Lean.")
+                }
                 Some(file) => {
                     format!("    Add this input as a scenario, or as a line of {file}.")
                 }
@@ -433,6 +475,18 @@ fn missed_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
         }
     }
     lines.extend(more(missed.len(), "faults that were not noticed", "  "));
+}
+
+/// A scenario becomes a proof in Lean, and one with 150 items is already too deep for `maxRecDepth`
+/// as Lean sets it.
+const LONG_LIST: usize = 100;
+
+fn longest_list(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => items.iter().map(longest_list).fold(items.len(), usize::max),
+        Value::Object(fields) => fields.values().map(longest_list).max().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// The faults that `verify` could not run. Nobody knows whether an input would show them.
@@ -572,8 +626,12 @@ pub(crate) fn shortfall(
 fn no_test(untested: &UntestedPart, min_percent: u8) -> String {
     let place = untested.place();
     if let Some(what) = untested.unreached() {
+        let remove = match untested.kind {
+            PartKind::Condition => " If no input can get there, remove the condition.",
+            _ => "",
+        };
         return format!(
-            "No tested input reaches a place in the model: {what}. So nothing says whether a suite would notice a mistake there (`min_percent = {min_percent}`). It is in {place}. Add a scenario or a saved input that gets there. If that takes too many steps, make the limit a value of the input, so that a test can choose a small one"
+            "No tested input reaches a place in the model: {what}. So nothing says whether a suite would notice a mistake there (`min_percent = {min_percent}`). It is in {place}. Add an input that gets there to specs/corpus/, or as a scenario. For a list of more than about {LONG_LIST} items only specs/corpus/ works with the usual limits of Lean.{remove} If it takes too many steps to get there, make the limit a value of the input, so that a test can choose a small one"
         );
     }
     let advice = match untested.kind {
@@ -685,7 +743,23 @@ mod tests {
             untested_parts: Vec::new(),
             not_covered: Vec::new(),
             faults,
+            rules: None,
         }
+    }
+
+    #[test]
+    fn a_spec_with_few_faults_says_how_little_its_score_means() {
+        let none = scored(vec![suite("Rust", 0, 0, 0)], Vec::new());
+        let one = scored(vec![suite("Rust", 1, 0, 1)], Vec::new());
+        let enough = scored(vec![suite("Rust", 3, 0, 3)], Vec::new());
+        assert_eq!(
+            lines(&[none, one, enough]),
+            [
+                "Strength: 4 of 4 faults noticed",
+                "  0 faults change an answer of Specs.Fee: the score says nothing about this spec",
+                "  Only 1 fault changes an answer of Specs.Fee: the score says little about this spec",
+            ]
+        );
     }
 
     #[test]
@@ -885,9 +959,9 @@ mod tests {
 
     #[test]
     fn a_limit_that_no_input_reaches_is_named_with_and_without_a_threshold() {
-        let part = |reason, part: &str| UntestedPart {
+        let part = |reason, kind, part: &str| UntestedPart {
             reason,
-            kind: PartKind::Condition,
+            kind,
             part: part.into(),
             definition: "Specs.Quota.onHit".into(),
             file: Some("formal/Specs/Quota.lean".into()),
@@ -895,11 +969,15 @@ mod tests {
         };
         let spec = SpecStrength {
             untested_parts: vec![
-                part(Untested::NeverTrue, "300 ≤ state.hits"),
-                part(Untested::NeverFalse, "a"),
-                part(Untested::NeverTaken, "case 1 of 2 of the `match` on `n`"),
+                part(Untested::NeverTrue, PartKind::Condition, "300 ≤ state.hits"),
+                part(Untested::NeverFalse, PartKind::Condition, "a"),
+                part(
+                    Untested::NeverTaken,
+                    PartKind::Case,
+                    "case 1 of 2 of the `match` on `n`",
+                ),
             ],
-            ..scored(vec![suite("Rust", 2, 0, 2)], Vec::new())
+            ..scored(vec![suite("Rust", 6, 0, 6)], Vec::new())
         };
         assert_eq!(
             lines(std::slice::from_ref(&spec))[1..],
@@ -917,8 +995,34 @@ mod tests {
         assert!(
             found.unscored[0].starts_with(
                 "No tested input reaches a place in the model: `300 ≤ state.hits` was never true."
-            ) && found.unscored[0].contains("Quota.lean:52. Add a scenario or a saved input"),
+            ) && found.unscored[0]
+                .contains("Quota.lean:52. Add an input that gets there to specs/corpus/"),
             "{found:?}"
+        );
+        // A case can be there only because Lean asks for it.
+        let removes = found.unscored.iter();
+        let removes: Vec<_> = removes
+            .map(|text| text.contains("If no input can get there, remove the condition."))
+            .collect();
+        assert_eq!(removes, [true, true, false]);
+    }
+
+    #[test]
+    fn an_input_with_a_long_list_goes_into_the_corpus() {
+        let advice = |items: usize| {
+            let mut long = fault(&["Rust"]);
+            let found = long.catching.as_mut().expect("catching");
+            found.input = json!({"order": {"items": vec![1; items]}});
+            lines(&[scored(vec![suite("Rust", 11, 1, 11)], vec![long])]).pop()
+        };
+        let short = "    Add this input as a scenario, or as a line of specs/corpus/01-fee.jsonl.";
+        assert_eq!(advice(LONG_LIST).as_deref(), Some(short));
+        let long = advice(LONG_LIST + 1).expect("advice");
+        assert!(
+            long.starts_with(
+                "    Add this input as a line of specs/corpus/01-fee.jsonl. Its list is too long"
+            ),
+            "{long}"
         );
     }
 
@@ -937,7 +1041,7 @@ mod tests {
                 part(Untested::NotChanged, PartKind::Call, "Nat.gcd a b"),
                 part(Untested::NeverTrue, PartKind::Condition, "xs.isEmpty"),
             ],
-            ..scored(vec![suite("Rust", 2, 0, 2)], Vec::new())
+            ..scored(vec![suite("Rust", 6, 0, 6)], Vec::new())
         };
         assert_eq!(
             lines(std::slice::from_ref(&spec))[1..],

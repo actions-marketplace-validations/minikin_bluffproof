@@ -185,6 +185,13 @@ Files and toolchain:
   Lean's functions that no fault says anything about, and other places that no input reached. The
   JSON report has a count for every fault of the model. `[strength] enabled = false` turns the score
   off.
+- After a pass, `verify` also warns when the theorems and scenarios say less than a rule: it names a
+  small fault in the model that none of them excludes, an input with both answers, and the rules that
+  allow both. It warns only when it is certain that all public theorems together allow both. One line
+  counts the faults for which it cannot tell. The JSON report has the details in `strength[].rules`.
+  The warning fails no run and does not count for `min_percent`.
+- The strength score names each spec in which fewer than three faults change an answer, because even a
+  full score then says little.
 - `.bluffproof.toml` can state the version of its format with `version = 1`. Another version is
   refused.
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a
