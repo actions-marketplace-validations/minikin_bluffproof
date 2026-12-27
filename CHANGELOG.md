@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-27
+
+Stricter verification for `--fresh`, Lean source audits and OpenSpec fences, faster `verify` runs
+with per-spec strength caching and cross-suite oracle caching, three new OpenSpec examples and a
+tighter README.
+
 ### Added
 
 - Three examples for OpenSpec projects: shop refunds with a proposed change (TypeScript), subscription
@@ -541,8 +547,9 @@ project's own test runner.
 - The Lean theorem audit accepts satisfiable enum guards and requires a
   kernel-checked proof before it reports a contradiction.
 
-[Unreleased]: https://github.com/minikin/bluffproof/compare/v0.2.2...HEAD
-[0.2.2]: https://github.com/minikin/bluffproof/compare/v0.2.1...v0.2.2
+[Unreleased]: https://github.com/minikin/bluffproof/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/minikin/bluffproof/compare/082dce8eb812f48719a66e6cbd0092a07d992d15...v0.2.3
+[0.2.2]: https://github.com/minikin/bluffproof/compare/v0.2.1...082dce8eb812f48719a66e6cbd0092a07d992d15
 [0.2.1]: https://github.com/minikin/bluffproof/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/minikin/bluffproof/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/minikin/bluffproof/releases/tag/v0.1.0
